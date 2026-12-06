@@ -315,7 +315,7 @@ All 30 listed components arrived, and none is missing.
 
 The design is the Claude design canvas "AI SRE MVP — Engineer dashboard", with four interactive screens (S1–S4). It includes the builder's own edits of 2026-12-06: the S1 table has a fixed height, and S4 is one column (the approval card full width, then the evidence, then the diff with the reproduction steps).
 
-A snapshot of the canvas files is kept in `design/engineer-dashboard/`, as `.dc.html` files and `canvas.json`. The canvas is the source of truth until the design is approved; after approval the snapshot is refreshed and dashboard coding starts (AC-23).
+**Approved by the builder, Siddharth PG, on 2026-12-06** (AC-23 met). The approved version is kept in `design/engineer-dashboard/` as `.dc.html` files and `canvas.json`; it is canvas version 1796563887-9804. Dashboard coding follows this snapshot. A later change to the design needs a new approval and a refreshed snapshot.
 
 ### Example: following one Incident through the dashboard
 
