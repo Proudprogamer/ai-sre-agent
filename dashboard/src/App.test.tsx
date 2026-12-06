@@ -58,7 +58,7 @@ describe("polling", () => {
 
 describe("raise form", () => {
   const open = async () => {
-    render(<App pollMs={1000} />);
+    render(<App pollMs={60000} />);
     fireEvent.click(await screen.findByRole("button", { name: "Raise incident" }));
     return await screen.findByRole("dialog");
   };
@@ -75,6 +75,7 @@ describe("raise form", () => {
     fireEvent.change(within(dlg).getByRole("textbox", { name: /Symptom/ }), { target: { value: "x".repeat(2001) } });
     fireEvent.click(within(dlg).getByRole("button", { name: "Raise" }));
     await within(dlg).findByText(/at most 2000/);
+    expect(calls.some((c) => c.method === "POST" && c.url === "/api/incidents")).toBe(false);
   });
 
   it("posts the incident, closes, and refetches the list", async () => {
@@ -83,8 +84,11 @@ describe("raise form", () => {
     incidents = [inc(99, { symptom: "checkout returns errors" })];
     fireEvent.click(within(dlg).getByRole("button", { name: "Raise" }));
     await screen.findByText("checkout returns errors");
+    const iPost = calls.findIndex((c) => c.method === "POST" && c.url === "/api/incidents");
+    expect(calls.slice(iPost + 1).some((c) => c.method === "GET" && c.url === "/api/incidents")).toBe(true);
     const post = calls.find((c) => c.method === "POST" && c.url === "/api/incidents")!;
-    expect(post.body).toMatchObject({ symptom: "checkout returns errors", affected_service: "flask-test-app", source: "manual, dashboard" });
+    expect(post.body).toMatchObject({ symptom: "checkout returns errors", source: "manual, dashboard" });
+    expect(post.body).not.toHaveProperty("affected_service");
     await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
   });
 
@@ -140,5 +144,13 @@ describe("filter", () => {
     const table = within(screen.getByRole("table"));
     expect(table.queryByText("symptom 2")).toBeNull();
     expect(table.getByText("symptom 1")).toBeTruthy();
+  });
+});
+
+describe("service column", () => {
+  it("shows the service of each incident", async () => {
+    incidents = [inc(1, { service: "billing-api" })];
+    render(<App pollMs={60000} />);
+    await within(await screen.findByRole("table")).findByText("billing-api");
   });
 });

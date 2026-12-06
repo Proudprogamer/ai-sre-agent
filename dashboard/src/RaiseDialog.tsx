@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { ApiError, raiseIncident } from "./api";
 import { Button } from "./components/ui/button";
 import { Dialog } from "./components/ui/dialog";
@@ -7,18 +7,20 @@ import { TextArea } from "./components/ui/text-area";
 import { TextField } from "./components/ui/text-field";
 
 export const MAX_SYMPTOM = 2000;
-const SERVICES = [
-  { value: "flask-test-app", label: "flask-test-app" },
-  { value: "", label: "Not sure" },
-];
+// Blank sends no affected_service, so the API applies its configured default (AISRE_SERVICE).
+const SERVICES = [{ value: "", label: "Default service" }];
 
 export function RaiseDialog({ open, onClose, onRaised }: { open: boolean; onClose: () => void; onRaised: () => void }) {
   const [symptom, setSymptom] = useState("");
   const [when, setWhen] = useState("");
-  const [service, setService] = useState("flask-test-app");
+  const [service, setService] = useState("");
   const [error, setError] = useState<string>();
   const [formError, setFormError] = useState<string>();
   const [busy, setBusy] = useState(false);
+
+  useEffect(() => {
+    if (!open) (setError(undefined), setFormError(undefined));
+  }, [open]);
 
   const submit = async () => {
     const text = symptom.trim();
