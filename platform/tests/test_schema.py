@@ -5,16 +5,22 @@ import psycopg
 import pytest
 
 from aisre import states
-from aisre.db import connect, init_schema
+from aisre.db import init_schema
 
 ROOT = Path(__file__).resolve().parents[2]
+
+
+TEST_URL = "postgresql://aisre:aisre@localhost:5432/aisre_test"  # DATABASE_URL is ignored on purpose
+ADMIN_URL = "postgresql://aisre:aisre@localhost:5432/aisre"
 
 
 @pytest.fixture(scope="session")
 def conn():
     subprocess.run(["docker", "compose", "up", "-d", "--wait"], cwd=ROOT, check=True)
-    c = connect()
-    c.autocommit = True
+    with psycopg.connect(ADMIN_URL, autocommit=True) as admin:
+        if not admin.execute("SELECT 1 FROM pg_database WHERE datname='aisre_test'").fetchone():
+            admin.execute("CREATE DATABASE aisre_test")
+    c = psycopg.connect(TEST_URL, autocommit=True)
     c.execute("DROP SCHEMA public CASCADE")
     c.execute("CREATE SCHEMA public")
     init_schema(c)
@@ -64,6 +70,7 @@ def test_timeline_update_refused(conn):
     e = new_entry(conn)
     with pytest.raises(psycopg.errors.RaiseException):
         conn.execute("UPDATE timeline_entry SET action='x' WHERE id=%s", (e,))
+    assert conn.execute("SELECT action FROM timeline_entry WHERE id=%s", (e,)).fetchone()[0] == "acknowledge"
 
 
 def test_timeline_delete_refused(conn):
@@ -96,6 +103,7 @@ def test_legal_transitions():
         ("AwaitingApproval", "FixRejected"), ("FixApproved", "Recovered"),
         ("FixRejected", "Recovered"), ("Inconclusive", "Recovered"),
         ("Fixing", "Paused"), ("Fixing", "Cancelled"), ("Queued", "Cancelled"),
+        ("Paused", "Cancelled"), ("Inconclusive", "Cancelled"),
     ]:
         assert S.transition(a, b) == b
 
@@ -103,7 +111,7 @@ def test_legal_transitions():
 def test_illegal_transitions():
     for a, b in [
         ("Queued", "Fixing"), ("FixApproved", "Cancelled"), ("FixRejected", "Cancelled"),
-        ("Recovered", "Cancelled"), ("Cancelled", "Queued"), ("Cancelled", "Paused"),
+        ("Recovered", "Cancelled"), ("Cancelled", "Queued"), ("Cancelled", "Paused"), ("Stopped", "Cancelled"),
         ("Stopped", "Fixing"), ("Recovered", "Fixing"), ("FixApproved", "Paused"),
     ]:
         with pytest.raises(states.IllegalTransition):
@@ -120,3 +128,9 @@ def test_paused_resumes_to_prior_state():
 
 def test_stages():
     assert states.STAGES[0] == "acknowledge" and states.STAGES[-1] == "checkpoint 2" and len(states.STAGES) == 11
+
+
+def test_all_record_tables_exist(conn):
+    names = {r[0] for r in conn.execute("SELECT tablename FROM pg_tables WHERE schemaname='public'")}
+    assert {"incident", "job", "checkpoint", "evidence_item", "hypothesis", "hypothesis_test",
+            "attempt", "decision", "model_call", "timeline_entry", "notification"} <= names
