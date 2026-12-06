@@ -29,9 +29,10 @@ CREATE TABLE IF NOT EXISTS checkpoint (
     id          BIGSERIAL PRIMARY KEY,
     incident_id BIGINT NOT NULL REFERENCES incident(id),
     stage       TEXT NOT NULL,
+    round       INT NOT NULL DEFAULT 1,
     result      JSONB NOT NULL DEFAULT '{}',
     created_at  TIMESTAMPTZ NOT NULL DEFAULT now(),
-    UNIQUE (incident_id, stage)
+    UNIQUE (incident_id, stage, round)
 );
 
 -- missing=true rows record a source that could not be queried (body stays empty)
@@ -61,6 +62,7 @@ CREATE TABLE IF NOT EXISTS hypothesis (
     status_reason TEXT
 );
 
+-- at most 2 tests per incident is enforced by the worker (NFR-18)
 CREATE TABLE IF NOT EXISTS hypothesis_test (
     id            BIGSERIAL PRIMARY KEY,
     incident_id   BIGINT NOT NULL REFERENCES incident(id),
@@ -84,12 +86,13 @@ CREATE TABLE IF NOT EXISTS attempt (
 CREATE TABLE IF NOT EXISTS decision (
     id           BIGSERIAL PRIMARY KEY,
     incident_id  BIGINT NOT NULL REFERENCES incident(id),
-    checkpoint   INT NOT NULL CHECK (checkpoint IN (1, 2)),
+    checkpoint   INT CHECK (checkpoint IN (1, 2)),  -- NULL for cancel / mark recovered
     choice       TEXT NOT NULL,
     person       TEXT NOT NULL,
     decided_at   TIMESTAMPTZ NOT NULL DEFAULT now(),
     reason       TEXT,
-    commit_shown TEXT
+    commit_shown TEXT,
+    keep_branch  BOOLEAN
 );
 
 CREATE TABLE IF NOT EXISTS model_call (
@@ -112,9 +115,12 @@ CREATE TABLE IF NOT EXISTS timeline_entry (
     input_summary  TEXT,
     output_summary TEXT,
     evidence_links JSONB NOT NULL DEFAULT '[]',
+    stage          TEXT,
+    reason         TEXT,
     status         TEXT NOT NULL
 );
 
+-- ponytail: trigger-only; the app role owns the table and could disable it. Add a non-owner app role with REVOKE UPDATE/DELETE/TRUNCATE if this leaves the builder's machine.
 CREATE OR REPLACE FUNCTION timeline_append_only() RETURNS trigger AS $$
 BEGIN
     RAISE EXCEPTION 'timeline_entry is append-only: % refused', TG_OP;

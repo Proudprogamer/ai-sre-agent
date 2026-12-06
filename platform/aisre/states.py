@@ -21,7 +21,7 @@ TRANSITIONS = {
 
 # Working states: can pause. Cancellable: any state before FixApproved/FixRejected/Recovered.
 WORKING = {"Queued", "Investigating", "AwaitingPriority", "Fixing", "AwaitingApproval"}
-CANCELLABLE = WORKING | {"Paused", "Inconclusive", "Stopped"}
+CANCELLABLE = WORKING | {"Paused", "Inconclusive"}
 
 
 class IllegalTransition(Exception):
