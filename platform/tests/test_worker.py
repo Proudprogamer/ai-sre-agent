@@ -356,8 +356,8 @@ def test_heartbeat_thread_keeps_long_stage_alive(db, dsn):
     seen = []
 
     def slow(ctx):
-        time.sleep(0.8)  # far longer than the 0.4s stale window below
-        seen.append(sweep(db, 0.4))
+        time.sleep(2.5)  # far longer than the 1.5s stale window below
+        seen.append(sweep(db, 1.5))
         return {}
 
     w = Worker(connect_to(dsn), {"gather evidence": slow, "hypotheses and priority": lambda c: {}},
@@ -468,11 +468,15 @@ def test_all_stages_checkpointed_finishes_transition(db, dsn):
     assert val(db, "SELECT status FROM job WHERE incident_id=%s", i) == "done"
 
 
-def test_paused_for_capacity_first_within_priority_band(db, dsn):
-    a = new_incident(db, priority="P3")
-    b = new_incident(db, priority="P3", state="Paused")
-    db.execute("UPDATE incident SET paused_from='Fixing', paused_reason='capacity' WHERE id=%s", (b,))
-    assert claim_as_new_worker(dsn)[1] == b
+def test_paused_for_capacity_first_within_band_but_never_ahead_of_higher_priority(db, dsn):
+    queued_p3 = new_incident(db, priority="P3")
+    paused_p3 = new_incident(db, priority="P3", state="Paused")
+    db.execute("UPDATE incident SET paused_from='Fixing', paused_reason='capacity' WHERE id=%s", (paused_p3,))
+    p2 = new_incident(db, priority="P2")
+    assert claim_as_new_worker(dsn)[1] == p2           # higher Priority takes the freed slot
+    assert claim_as_new_worker(dsn)[1] == paused_p3    # then the yielded incident, ahead of its band's queue
+    db.execute("UPDATE job SET status='done' WHERE status='running'")
+    assert claim_as_new_worker(dsn)[1] == queued_p3
 
 
 def test_concurrent_claims_one_org_at_most_two_running(db, dsn):

@@ -81,6 +81,9 @@ def _timeline(conn, iid, action, stage=None, status="ok", summary=None, reason=N
 
 
 class Worker:
+    # ponytail: claim order is Priority band first, then capacity-Paused, then FIFO. Paused-first overall would let a
+    # yielded incident retake the slot it just freed for a higher-Priority one.
+    # connect_fn must return a fresh autocommit connection on every call: the heartbeat thread owns and closes its own.
     def __init__(self, connect_fn=_connect, handlers=None, worker_id=None, sleep=time.sleep, hb_interval=HB_SECONDS):
         self.hb_interval = hb_interval
         self.connect_fn, self.handlers, self.sleep = connect_fn, handlers or {}, sleep
@@ -124,6 +127,11 @@ class Worker:
                     c.execute(f"UPDATE job SET heartbeat_at=now() WHERE {GUARD}", (job_id, self.id))
                 except Exception:
                     log.exception("heartbeat failed")
+                    if c is not None:
+                        try:
+                            c.close()
+                        except Exception:
+                            pass
                     c = None  # ponytail: a dead heartbeat connection is retried next tick; no escalation
             if c is not None:
                 try:
@@ -198,7 +206,8 @@ class Worker:
     def _fail(self, iid, job_id, stage, e):
         log.error("stage %s failed for incident %s: %s: %s", stage, iid, type(e).__name__, e)
         with self.conn.transaction():  # ponytail: failed jobs are not retried; escalation policy arrives with T09/T10
-            self.conn.execute(f"UPDATE job SET status='failed' WHERE {GUARD}", (job_id, self.id))
+            if self.conn.execute(f"UPDATE job SET status='failed' WHERE {GUARD}", (job_id, self.id)).rowcount == 0:
+                raise LeaseLost(job_id)
             _timeline(self.conn, iid, f"{stage} failed", stage, "failed", reason=mask(f"{type(e).__name__}: {e}"))
 
     def run_job(self, job_id, iid):
@@ -266,7 +275,13 @@ class Worker:
                     raise
                 self._fail(iid, job_id, stage, e)
                 return
-            if self._maybe_yield(iid, job_id):
+            try:
+                if self._maybe_yield(iid, job_id):
+                    return
+            except IllegalTransition:  # cancelled between the checkpoint and the yield
+                with conn.transaction():
+                    _timeline(conn, iid, f"cancelled during {stage}", stage, reason="incident changed before yield")
+                    self._finish(conn, job_id)
                 return
 
     def step(self):
