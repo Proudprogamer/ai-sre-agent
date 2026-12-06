@@ -46,10 +46,10 @@ class RenderAdapter:
     def get_deploy(self, service_id, deploy_id, **kw):
         return self.request("GET", f"/services/{service_id}/deploys/{deploy_id}", **kw)
 
-    def logs(self, owner_id, service_id, start, end, limit=200, **kw):
-        q = {"ownerId": owner_id, "resource": service_id, "startTime": start, "endTime": end, "limit": limit}
+    def logs(self, owner_id, service_id, start, end, limit=100, **kw):
+        q = {"ownerId": owner_id, "resource": [service_id], "startTime": start, "endTime": end, "limit": limit}
         return self.request("GET", "/logs", q, **kw)
 
     def metrics(self, name, service_id, start, end, **kw):
-        return self.request("GET", f"/metrics/{name}", {"resource": service_id, "startTime": start,
+        return self.request("GET", f"/metrics/{name}", {"resource": [service_id], "startTime": start,
                                                         "endTime": end}, **kw)

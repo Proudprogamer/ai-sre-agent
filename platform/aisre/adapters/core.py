@@ -4,7 +4,9 @@ One call = timeout, up to RETRIES retries with exponential backoff on timeout/5x
 capped), a per-dependency circuit breaker, and one outgoing-call log entry per attempt (allowed or refused).
 Log fields: ts, dependency, method, host, path, outcome, status, incident_id. Never headers, query or tokens.
 """
+import http.client
 import json
+import math
 import os
 import threading
 import time
@@ -85,11 +87,19 @@ class Breaker:
                 self.opened_at = self.clock()
 
 
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *a, **k):
+        return None  # never follow: a redirect would carry Authorization to a host outside the allowlist
+
+
+_OPENER = urllib.request.build_opener(_NoRedirect)
+
+
 def urllib_transport(method, url, headers, timeout):
     """-> (status, headers dict, body bytes). Raises TimeoutError / OSError on network failure."""
     req = urllib.request.Request(url, method=method, headers=headers)
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as r:
+        with _OPENER.open(req, timeout=timeout) as r:
             return r.status, dict(r.headers), r.read()
     except urllib.error.HTTPError as e:
         return e.code, dict(e.headers), e.read()
@@ -118,7 +128,7 @@ class Client:
         if not self.breaker.allow():
             self.log.record(self.name, "GET", self.host, path, "circuit_open", None, incident_id)
             raise CircuitOpen(f"{self.name} circuit open")
-        url = self.base_url + path + ("?" + urllib.parse.urlencode(query) if query else "")
+        url = self.base_url + path + ("?" + urllib.parse.urlencode(query, doseq=True) if query else "")
         last = None
         for attempt in range(self.retries + 1):
             wait = self.backoff * 2 ** attempt
@@ -127,13 +137,18 @@ class Client:
             except TimeoutError:
                 self.log.record(self.name, "GET", self.host, path, "timeout", None, incident_id)
                 last = DependencyError(f"{self.name} timed out")
-            except OSError as e:
+            except (OSError, http.client.HTTPException, ValueError) as e:
                 self.log.record(self.name, "GET", self.host, path, "error", None, incident_id)
                 last = DependencyError(f"{self.name} network error: {type(e).__name__}")
             else:
-                self.log.record(self.name, "GET", self.host, path, "ok" if status < 400 else f"http_{status}",
+                redirect = 300 <= status < 400
+                self.log.record(self.name, "GET", self.host, path,
+                                "ok" if status < 300 else "redirect_refused" if redirect else f"http_{status}",
                                 status, incident_id)
-                if status < 400:
+                if redirect:  # never followed, never retried
+                    self.breaker.success()
+                    raise DependencyError(f"{self.name} returned redirect HTTP {status} (not followed)", status)
+                if status < 300:
                     self.breaker.success()
                     try:
                         return json.loads(body)
@@ -144,8 +159,9 @@ class Client:
                     raise DependencyError(f"{self.name} returned HTTP {status}", status)
                 last = DependencyError(f"{self.name} returned HTTP {status}", status)
                 try:
-                    wait = min(float(dict((k.lower(), v) for k, v in rh.items()).get("retry-after", wait)),
-                               RETRY_AFTER_CAP)
+                    ra = float(dict((k.lower(), v) for k, v in rh.items()).get("retry-after", "nan"))
+                    if math.isfinite(ra):
+                        wait = min(max(ra, 0.0), RETRY_AFTER_CAP)
                 except (TypeError, ValueError):
                     pass
             if attempt < self.retries:

@@ -6,15 +6,15 @@ from pathlib import Path
 import pytest
 
 from aisre.adapters import CallLog, GitHubAdapter, RenderAdapter, Refused, collect_evidence, store_evidence
-from aisre.adapters.core import Breaker, CircuitOpen, DependencyError, MissingCredentials
+from aisre.adapters.core import Breaker, CircuitOpen, DependencyError, MissingCredentials, urllib_transport
 
 ROOT = Path(__file__).resolve().parents[2]
 FAKE_RENDER, FAKE_GH = "rnd_FAKEKEYFAKEKEYFAKEKEY0000", "ghp_FAKEFAKEFAKEFAKEFAKEFAKEFAKEFAKE0001"
 WINDOW = ("2026-01-01T00:00:00Z", "2026-01-01T01:00:00Z")
 LEAKS = ["ghp_FAKEFAKEFAKEFAKEFAKEFAKEFAKEFAKE0000", "fakeuser:fakepass", "fake.person@example.invalid"]
-LOGLINES = [{"timestamp": "t1", "message": f"boot GITHUB_TOKEN={LEAKS[0]} db postgres://{LEAKS[1]}@fake-host.invalid:5432/fakedb"},
+LOGLINES = [{"timestamp": "t1", "labels": [{"name": "level", "value": "error"}], "message": f"boot GITHUB_TOKEN={LEAKS[0]} db postgres://{LEAKS[1]}@fake-host.invalid:5432/fakedb"},
             {"timestamp": "t2", "message": f"user {LEAKS[2]} hit 500"}]
-DEPLOYS = [{"deploy": {"id": "dep-3", "status": "live", "createdAt": "2026-01-03", "commit": {"id": "c3c3c3c", "message": "bad"}}},
+DEPLOYS = [{"deploy": {"id": "dep-3", "status": "live", "createdAt": "2026-01-03", "trigger": "new_commit", "commit": {"id": "c3c3c3c", "message": "bad"}}},
            {"deploy": {"id": "dep-2", "status": "build_failed", "createdAt": "2026-01-02", "commit": {"id": "b2b2b2b"}}},
            {"deploy": {"id": "dep-1", "status": "deactivated", "createdAt": "2026-01-01", "commit": {"id": "a1a1a1a"}}}]
 
@@ -35,7 +35,7 @@ class Fake:
                 return v if isinstance(v, tuple) else (200, {}, json.dumps(v).encode())
         data = {"v1/services": [], "v1/services/svc-1": {"id": "svc-1", "ownerId": "own-1"},
                 "v1/services/svc-1/deploys": DEPLOYS, "v1/services/svc-1/deploys/dep-1": DEPLOYS[2]["deploy"],
-                "v1/logs": {"logs": LOGLINES}, "v1/metrics/cpu": [1], "v1/metrics/memory": [2],
+                "v1/logs": {"logs": LOGLINES, "hasMore": True}, "v1/metrics/cpu": [1], "v1/metrics/memory": [2],
                 "v1/metrics/http-requests": [3]}.get(path)
         if path.startswith("repos/"):
             if "/compare/" in path:
@@ -140,17 +140,64 @@ def test_push_refused(log, repo, b):
     assert ran == [] and log.entries[-1]["outcome"] == "refused"
 
 
-def test_push_fix_branch(log, repo):
+def test_push_fix_branch(log, repo, tmp_path):
     bare, work, _ = repo
     _, g, _, _ = mk(log)
     seen = []
     real = subprocess.run
-    cmd = g.push_fix_branch(work, "fix/inc-1-h1", incident_id=1, run=lambda c, **k: (seen.append(c), real(c, **k))[1])
-    assert cmd == ["git", "push", "origin", "refs/heads/fix/inc-1-h1:refs/heads/fix/inc-1-h1"] == seen[0]
+    def run(c, **k):
+        seen.append((c, k["env"]))
+        return real(c, **k)
+    cmd = g.push_fix_branch(work, "fix/inc-1-h1", incident_id=1, run=run, allowed_push_url=str(bare))
+    argv, env = seen[-1]
+    assert argv == cmd and cmd[0] == "git" and cmd[-4:] == ["push", "--no-verify", "origin",
+                                                          "refs/heads/fix/inc-1-h1:refs/heads/fix/inc-1-h1"]
+    assert "credential.helper=" in cmd and any(a.startswith("core.hooksPath=") for a in cmd)
+    assert FAKE_GH not in " ".join(cmd) and env["GITHUB_TOKEN"] == FAKE_GH  # token only in child env
+    assert env["GIT_CONFIG_NOSYSTEM"] == "1" and env["GIT_TERMINAL_PROMPT"] == "0"
+    assert seen[0][0] == ["git", "remote", "get-url", "--push", "origin"]
     out = subprocess.run(["git", "-C", str(bare), "branch", "--list"], capture_output=True, text=True).stdout
     assert "fix/inc-1-h1" in out and "master" not in out and "main" not in out
     e = log.entries[-1]
     assert (e["method"], e["path"], e["outcome"], e["incident_id"]) == ("PUSH", "refs/heads/fix/inc-1-h1", "ok", 1)
+    assert FAKE_GH not in log.path.read_text()
+
+
+def test_push_env_scrubbed(log, repo, monkeypatch):
+    bare, work, _ = repo
+    monkeypatch.setenv("GIT_DIR", "/elsewhere")
+    monkeypatch.setenv("GIT_SSH_COMMAND", "evil")
+    _, g, _, _ = mk(log)
+    envs = []
+    g.push_fix_branch(work, "fix/inc-1-h1", run=lambda c, **k: (envs.append(k["env"]), subprocess.run(c, **k))[1],
+                      allowed_push_url=str(bare))
+    assert all("GIT_DIR" not in e and "GIT_SSH_COMMAND" not in e for e in envs)
+
+
+def test_push_wrong_remote_refused(log, repo):
+    _, work, _ = repo
+    _, g, _, _ = mk(log)
+    calls = []
+    real = subprocess.run
+    with pytest.raises(Refused):
+        g.push_fix_branch(work, "fix/a", run=lambda c, **k: (calls.append(c), real(c, **k))[1])
+    assert len(calls) == 1 and calls[0][1] == "remote" and log.entries[-1]["outcome"] == "refused"
+
+
+def test_push_needs_token(log, repo, monkeypatch):
+    bare, work, _ = repo
+    monkeypatch.delenv("GITHUB_TOKEN")
+    _, g, _, _ = mk(log)
+    with pytest.raises(MissingCredentials):
+        g.push_fix_branch(work, "fix/a", run=lambda *a, **k: pytest.fail("ran"), allowed_push_url=str(bare))
+
+
+def test_github_url_default_allowed(log):
+    class P: returncode, stdout = 0, "https://github.com/o/r.git\n"
+    _, g, _, _ = mk(log)
+    got = []
+    g.push_fix_branch(".", "fix/a", run=lambda c, **k: (got.append(c), P())[1])
+    assert len(got) == 2 and got[1][-3:-1] == ["--no-verify", "origin"]
 
 
 def test_retry_5xx_then_success_and_retry_after(log):
@@ -281,3 +328,126 @@ def test_store_evidence_masked_rows(log):
         assert len(rows) == len(items) + 1
         assert not any(s in str(rows) for s in LEAKS)
         assert any(r[2] and r[3] == "degraded: render circuit open" and r[1] is None for r in rows)
+
+
+# ---- review fixes ----
+def test_redirect_not_followed_fake(log):
+    calls = []
+    def t(m, url, h, to):
+        calls.append(url)
+        return 302, {"Location": "http://evil.invalid/x"}, b""
+    r = RenderAdapter(transport=t, log=log, sleep=lambda s: None)
+    with pytest.raises(DependencyError) as e:
+        r.list_services()
+    assert e.value.status == 302 and len(calls) == 1 and log.entries[-1]["outcome"] == "redirect_refused"
+
+
+def test_redirect_not_followed_real_urllib():
+    import http.server, threading
+    hits = {"evil": [], "good": []}
+    def handler(kind, loc):
+        class H(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                hits[kind].append(self.headers.get("Authorization"))
+                self.send_response(302 if loc else 200)
+                if loc:
+                    self.send_header("Location", loc)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+            def log_message(self, *a): pass
+        return H
+    evil = http.server.HTTPServer(("127.0.0.1", 0), handler("evil", None))
+    good = http.server.HTTPServer(("127.0.0.1", 0), handler("good", f"http://127.0.0.1:{evil.server_port}/x"))
+    for sv in (evil, good):
+        threading.Thread(target=sv.serve_forever, daemon=True).start()
+    status, _, _ = urllib_transport("GET", f"http://127.0.0.1:{good.server_port}/", {"Authorization": "Bearer x"}, 5)
+    evil.shutdown(); good.shutdown()
+    assert status == 302 and len(hits["good"]) == 1 and hits["evil"] == []
+
+
+@pytest.mark.parametrize("exc", [__import__("http.client").client.RemoteDisconnected("x"), ValueError("bad url")])
+def test_transport_exceptions_are_failures(log, exc):
+    br = Breaker(1, 30)
+    r, *_ = mk(log, fr=Fake(fail=exc), breaker=br)
+    with pytest.raises(DependencyError):
+        r.list_services()
+    assert log.entries[0]["outcome"] == "error" and br.opened_at is not None
+
+
+@pytest.mark.parametrize("ra,expect", [("nan", 0.5), ("inf", 0.5), ("-5", 0.0), ("999", 5.0), ("abc", 0.5)])
+def test_retry_after_clamped(log, ra, expect):
+    seq = [(503, {"Retry-After": ra}, b""), (200, {}, b"{}")]
+    sleeps = []
+    RenderAdapter(transport=lambda *a: seq.pop(0), log=log, sleep=sleeps.append).list_services()
+    assert sleeps == [expect]
+
+
+def test_partial_metrics_adds_missing_entry(log):
+    fr = Fake(overrides={"v1/metrics/memory": (403, {}, b"{}")})
+    r, g, *_ = mk(log, fr=fr)
+    items, missing = collect_evidence(1, "svc-1", WINDOW, render=r, github=g)
+    assert any(i["source"] == "render_metrics" for i in items)
+    assert [(m["source"], m["reason"]) for m in missing] == [("render_metrics", "degraded: partial (memory)")]
+
+
+def test_logs_query_shape_and_hasmore(log):
+    r, g, fr, _ = mk(log)
+    items, _ = collect_evidence(1, "svc-1", WINDOW, "a1a1a1a", "c3c3c3c", render=r, github=g)
+    url = next(c[1] for c in fr.calls if "/logs" in c[1])
+    assert "ownerId=own-1" in url and "resource=svc-1" in url and "limit=100" in url
+    lg = next(i for i in items if i["source"] == "render_logs")
+    assert "hasMore=True" in lg["query"] and "truncated" in lg["body"] and "level=error" in lg["body"]
+
+
+def test_same_commit_gives_empty_diff_item(log):
+    ds = [{"deploy": {"id": "d2", "status": "live", "createdAt": "2", "trigger": "service_updated", "commit": {"id": "c3c3c3c"}}},
+          {"deploy": {"id": "d1", "status": "deactivated", "createdAt": "1", "commit": {"id": "c3c3c3c"}}}]
+    r, g, fr, fg = mk(log, fr=Fake(overrides={"deploys": ds}))
+    items, missing = collect_evidence(1, "svc-1", WINDOW, render=r, github=g)
+    d = next(i for i in items if i["source"] == "github_diff")
+    assert d["body"] == "same commit c3c3c3c on both deploys; the change between them is not in git (trigger: service_updated)"
+    assert missing == [] and fg.calls == []
+    assert "trigger=service_updated" in next(i for i in items if i["source"] == "render_deploys")["body"]
+
+
+def test_refused_and_no_owner_reasons(log):
+    r, g, *_ = mk(log)
+    r.list_deploys = lambda *a, **k: r.request("POST", "/services/x/deploys")
+    _, missing = collect_evidence(1, "svc-1", WINDOW, "a1a1a1a", "c3c3c3c", render=r, github=g)
+    assert next(m["reason"] for m in missing if m["source"] == "render_deploys").startswith("refused by allowlist")
+    r2, g2, *_ = mk(log, fr=Fake(overrides={"v1/services/svc-1": {"id": "svc-1"}}))
+    _, missing = collect_evidence(1, "svc-1", WINDOW, "a1a1a1a", "c3c3c3c", render=r2, github=g2)
+    assert "ownerId" in next(m["reason"] for m in missing if m["source"] == "render_logs")
+
+
+def test_overall_deadline(log):
+    r, g, *_ = mk(log, fr=Fake(delay=1.5), fg=Fake(delay=1.5))
+    t = time.time()
+    items, missing = collect_evidence(1, "svc-1", WINDOW, "a1a1a1a", "c3c3c3c", render=r, github=g,
+                                      owner_id="o", timeout=0.4)
+    assert time.time() - t < 1.2 and items == [] and all("timed out" in m["reason"] for m in missing) and len(missing) == 4
+
+
+def test_mask_before_truncate(log):
+    secret = "ghp_FAKEFAKEFAKEFAKEFAKEFAKEFAKEFAKE0000"
+    patch = "x" * 3990 + f" TOKEN={secret}"  # secret straddles the 4000 cut
+    fg = Fake(overrides={"compare/a1a1a1a...c3c3c3c": {"ahead_by": 1, "files": [{"filename": "f", "patch": patch}]}})
+    r, g, *_ = mk(log, fg=fg)
+    items, _ = collect_evidence(1, "svc-1", WINDOW, "a1a1a1a", "c3c3c3c", render=r, github=g)
+    assert "ghp_FAKE" not in next(i for i in items if i["source"] == "github_diff")["body"]
+
+
+@pytest.mark.parametrize("path", ["/repos/./r", "/repos/o/..", "/repos/../r/commits/abc1234", "/repos/o/r/compare/a..b...c",
+                                  "/repos/o/r/compare/a...b...c", "/repos/o/r/compare/a...", "/repos/o/r/compare/...b",
+                                  "/repos/o/r/compare/a....b"])
+def test_github_regex_tight(log, path):
+    _, g, _, fg = mk(log)
+    with pytest.raises(Refused):
+        g.request("GET", path)
+    assert fg.calls == []
+
+
+def test_github_compare_slash_refs_ok(log):
+    _, g, _, fg = mk(log)
+    g.compare("fix/x", "main")
+    assert len(fg.calls) == 1
