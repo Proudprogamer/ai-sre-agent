@@ -2,10 +2,16 @@
 
 Stage handlers are plain callables: handlers[stage](ctx) -> dict. The dict may carry
 "summary" (free text, masked before storing) and "end_state" (state to enter after the last stage).
+
+A stage can run again after a crash, a lost lease or a PostgreSQL outage (its checkpoint is written only after it
+returns). Handlers with side effects (Fix branch writes, notifications, Sandbox starts) MUST be idempotent on
+ctx.key == (incident_id, stage, round).
 """
 import json
+import logging
 import os
 import socket
+import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 
@@ -13,7 +19,9 @@ import psycopg
 
 from aisre.db import connect
 from aisre.masking import mask
-from aisre.states import transition
+from aisre.states import IllegalTransition, transition
+
+log = logging.getLogger("aisre.worker")
 
 ORG_CAP = 2    # NFR-18: active incidents per organization
 TEST_CAP = 2   # NFR-18: parallel hypothesis tests per incident
@@ -26,16 +34,30 @@ NOTIFY = {"AwaitingPriority": "checkpoint_waiting", "AwaitingApproval": "checkpo
           "Inconclusive": "inconclusive", "Paused": "paused"}
 CLAIMABLE = "(i.state IN ('Queued','Investigating','Fixing') OR (i.state='Paused' AND i.paused_reason='capacity'))"
 DOWN = (psycopg.OperationalError, psycopg.InterfaceError)
+HB_SECONDS = 10
+GUARD = "id=%s AND holder=%s AND status='running'"  # the lease: only the current holder may touch its job
 LOCK = "SELECT pg_advisory_xact_lock(80080)"
 # ponytail: one global advisory lock serializes claims; fine for one organization, revisit past ~dozens of workers.
 
 
+class LeaseLost(Exception):
+    """Another worker took this job (sweeper requeue); abandon without writing anything."""
+
+
+def _connect():
+    c = connect()
+    c.autocommit = True
+    return c
+
+
 class Ctx:
-    def __init__(self, conn, job_id, incident_id, round_):
-        self.conn, self.job_id, self.incident_id, self.round = conn, job_id, incident_id, round_
+    def __init__(self, conn, job_id, incident_id, round_, stage, holder):
+        self.conn, self.job_id, self.incident_id, self.round, self.stage = conn, job_id, incident_id, round_, stage
+        self.key = (incident_id, stage, round_)  # idempotency key for side effects
+        self.holder = holder
 
     def heartbeat(self):
-        self.conn.execute("UPDATE job SET heartbeat_at=now() WHERE id=%s", (self.job_id,))
+        self.conn.execute(f"UPDATE job SET heartbeat_at=now() WHERE {GUARD}", (self.job_id, self.holder))
 
 
 def run_parallel(tasks, cap=TEST_CAP):
@@ -59,7 +81,8 @@ def _timeline(conn, iid, action, stage=None, status="ok", summary=None, reason=N
 
 
 class Worker:
-    def __init__(self, connect_fn=connect, handlers=None, worker_id=None, sleep=time.sleep):
+    def __init__(self, connect_fn=_connect, handlers=None, worker_id=None, sleep=time.sleep, hb_interval=HB_SECONDS):
+        self.hb_interval = hb_interval
         self.connect_fn, self.handlers, self.sleep = connect_fn, handlers or {}, sleep
         self.id = worker_id or f"{socket.gethostname()}-{os.getpid()}"
         self.conn = None
@@ -78,6 +101,53 @@ class Worker:
         if target in NOTIFY:
             conn.execute("INSERT INTO notification (incident_id, kind) VALUES (%s,%s)", (iid, NOTIFY[target]))
 
+    # --- lease helpers -----------------------------------------------------------------------
+    def _lease(self, conn, job_id):
+        if conn.execute(f"UPDATE job SET heartbeat_at=now() WHERE {GUARD}", (job_id, self.id)).rowcount == 0:
+            raise LeaseLost(job_id)
+
+    def _finish(self, conn, job_id, status="done", requeue=False):
+        sql = "UPDATE job SET status=%s" + (", holder=NULL" if requeue else "") + f" WHERE {GUARD}"
+        if conn.execute(sql, (status, job_id, self.id)).rowcount == 0:
+            raise LeaseLost(job_id)
+
+    def _start_heartbeat(self, job_id):
+        """Heartbeat on its own connection so a long stage cannot look dead (NFR-02)."""
+        stop = threading.Event()
+
+        def loop():
+            c = None
+            while not stop.wait(self.hb_interval):
+                try:
+                    if c is None:
+                        c = self.connect_fn()
+                    c.execute(f"UPDATE job SET heartbeat_at=now() WHERE {GUARD}", (job_id, self.id))
+                except Exception:
+                    log.exception("heartbeat failed")
+                    c = None  # ponytail: a dead heartbeat connection is retried next tick; no escalation
+            if c is not None:
+                try:
+                    c.close()
+                except Exception:
+                    pass
+
+        t = threading.Thread(target=loop, daemon=True)
+        t.start()
+        return lambda: (stop.set(), t.join(2))
+
+    def _is_down(self, e):
+        """PostgreSQL counts as unreachable only if the connection is gone or a fresh SELECT 1 fails."""
+        if not isinstance(e, DOWN):
+            return False
+        c = self.conn
+        if c is None or c.closed or c.broken:
+            return True
+        try:
+            c.execute("SELECT 1")
+            return False
+        except Exception:
+            return True
+
     # --- claim -------------------------------------------------------------------------------
     def claim(self):
         """Returns (job_id, incident_id) or None. SKIP LOCKED + per-org cap, higher verified Priority first."""
@@ -86,6 +156,8 @@ class Worker:
         conn = self.conn
         with conn.transaction():
             conn.execute(LOCK)
+            conn.execute("UPDATE job SET status='done' WHERE status='queued' AND incident_id IN "
+                         "(SELECT id FROM incident WHERE state IN ('Cancelled','Stopped'))")
             own = conn.execute(  # a job this worker already holds (it lost its connection mid-stage)
                 "UPDATE job SET heartbeat_at=now() WHERE id=(SELECT id FROM job WHERE holder=%s AND status='running' "
                 "ORDER BY id LIMIT 1) RETURNING id, incident_id", (self.id,)).fetchone()
@@ -103,33 +175,45 @@ class Worker:
             conn.execute("UPDATE job SET status='running', holder=%s, heartbeat_at=now() WHERE id=%s", (self.id, row[0]))
             return row
 
-    def _should_yield(self, iid):
-        """NFR-07: at a checkpoint, a lower-Priority running incident makes room for a verified higher one."""
+    def _maybe_yield(self, iid, job_id):
+        """NFR-07: at a checkpoint, yield to a queued incident verified at a strictly higher Priority when the
+        org cap is full. The first runner to reach a checkpoint yields; check and yield share one locked transaction."""
         conn = self.conn
         org, prio = conn.execute("SELECT organization, verified_priority FROM incident WHERE id=%s", (iid,)).fetchone()
         with conn.transaction():
             conn.execute(LOCK)
             running = conn.execute(
-                "SELECT j.incident_id FROM job j JOIN incident i ON i.id=j.incident_id WHERE j.status='running' "
-                "AND i.organization IS NOT DISTINCT FROM %s ORDER BY i.verified_priority DESC NULLS FIRST, i.id DESC",
-                (org,)).fetchall()
-            if len(running) < ORG_CAP or running[0][0] != iid:  # only the lowest-Priority runner yields
+                "SELECT count(*) FROM job j JOIN incident i ON i.id=j.incident_id WHERE j.status='running' "
+                "AND i.organization IS NOT DISTINCT FROM %s", (org,)).fetchone()[0]
+            if running < ORG_CAP or not conn.execute(
+                    f"SELECT 1 FROM job j JOIN incident i ON i.id=j.incident_id WHERE j.status='queued' AND {CLAIMABLE} "
+                    f"AND i.organization IS NOT DISTINCT FROM %s AND i.verified_priority IS NOT NULL "
+                    f"AND (%s::text IS NULL OR i.verified_priority < %s) LIMIT 1", (org, prio, prio)).fetchone():
                 return False
-            return bool(conn.execute(
-                f"SELECT 1 FROM job j JOIN incident i ON i.id=j.incident_id WHERE j.status='queued' AND {CLAIMABLE} "
-                f"AND i.organization IS NOT DISTINCT FROM %s AND i.verified_priority IS NOT NULL "
-                f"AND (%s::text IS NULL OR i.verified_priority < %s) LIMIT 1", (org, prio, prio)).fetchone())
+            self._finish(conn, job_id, "queued", requeue=True)
+            self.move(conn, iid, "Paused", "capacity")
+            return True
 
     # --- run ---------------------------------------------------------------------------------
+    def _fail(self, iid, job_id, stage, e):
+        log.error("stage %s failed for incident %s: %s: %s", stage, iid, type(e).__name__, e)
+        with self.conn.transaction():  # ponytail: failed jobs are not retried; escalation policy arrives with T09/T10
+            self.conn.execute(f"UPDATE job SET status='failed' WHERE {GUARD}", (job_id, self.id))
+            _timeline(self.conn, iid, f"{stage} failed", stage, "failed", reason=mask(f"{type(e).__name__}: {e}"))
+
     def run_job(self, job_id, iid):
         conn = self.conn
-        state, pf, reason = conn.execute("SELECT state, paused_from, paused_reason FROM incident WHERE id=%s", (iid,)).fetchone()
+        state, pf = conn.execute("SELECT state, paused_from FROM incident WHERE id=%s", (iid,)).fetchone()
         with conn.transaction():
+            self._lease(conn, job_id)
             if state == "Queued":
                 self.move(conn, iid, "Investigating")
             elif state == "Paused":
                 self.move(conn, iid, pf)  # resume after waiting for capacity
         state = conn.execute("SELECT state FROM incident WHERE id=%s", (iid,)).fetchone()[0]
+        if state not in PHASES:  # cancelled / stopped / otherwise not ours to work
+            self._finish(conn, job_id)
+            return
         stages, end = PHASES[state]
         rnd = 1
         if state == "Fixing":
@@ -138,37 +222,51 @@ class Worker:
                 stages = REWORK
         done = {s for (s,) in conn.execute("SELECT stage FROM checkpoint WHERE incident_id=%s AND round=%s", (iid, rnd))}
         todo = [s for s in stages if s not in done]  # NFR-02: checkpointed stages are skipped
+        if not todo:  # every stage saved but the transition never happened
+            with conn.transaction():
+                self._lease(conn, job_id)
+                self.move(conn, iid, end)
+                self._finish(conn, job_id)
+            return
         for n, stage in enumerate(todo):
             cur = conn.execute("SELECT state FROM incident WHERE id=%s", (iid,)).fetchone()[0]
             if cur != state:  # cancelled (or otherwise moved) while we worked
-                conn.execute("UPDATE job SET status='done' WHERE id=%s", (job_id,))
+                with conn.transaction():
+                    _timeline(conn, iid, f"cancelled before {stage}", stage, reason=f"incident is {cur}")
+                    self._finish(conn, job_id)
                 return
+            self._lease(conn, job_id)  # lost lease: abandon before any side effect
             conn.execute("UPDATE incident SET current_stage=%s WHERE id=%s", (stage, iid))
-            conn.execute("UPDATE job SET heartbeat_at=now() WHERE id=%s", (job_id,))
             conn.execute("SELECT 1")  # DB down here -> raises before any side effect starts (NFR-03)
             try:
-                result = self.handlers[stage](Ctx(conn, job_id, iid, rnd)) or {}
+                result = self.handlers[stage](Ctx(conn, job_id, iid, rnd, stage, self.id)) or {}
                 last = n == len(todo) - 1
                 with conn.transaction():  # checkpoint, timeline, transition, notification: all or nothing
-                    summary = mask(result.get("summary"))
+                    self._lease(conn, job_id)
                     conn.execute("INSERT INTO checkpoint (incident_id, stage, round, result) VALUES (%s,%s,%s,%s) "
                                  "ON CONFLICT DO NOTHING", (iid, stage, rnd, json.dumps(mask(result))))
-                    _timeline(conn, iid, stage, stage, summary=summary)
+                    _timeline(conn, iid, stage, stage, summary=mask(result.get("summary")))
                     if last or result.get("end_state"):
                         self.move(conn, iid, result.get("end_state") or end)
-                        conn.execute("UPDATE job SET status='done' WHERE id=%s", (job_id,))
+                        self._finish(conn, job_id)
                         return
-            except DOWN:
+            except LeaseLost:
                 raise
-            except Exception as e:  # ponytail: failed jobs are not retried; escalation policy arrives with T09/T10
-                with conn.transaction():
-                    conn.execute("UPDATE job SET status='failed' WHERE id=%s", (job_id,))
-                    _timeline(conn, iid, f"{stage} failed", stage, "failed", reason=mask(f"{type(e).__name__}: {e}"))
+            except IllegalTransition as e:
+                cur = conn.execute("SELECT state FROM incident WHERE id=%s", (iid,)).fetchone()[0]
+                if cur != state:  # cancelled/stopped mid-stage: not a failure
+                    with conn.transaction():
+                        _timeline(conn, iid, f"cancelled during {stage}", stage, reason=f"incident is {cur}")
+                        self._finish(conn, job_id)
+                    return
+                self._fail(iid, job_id, stage, e)
                 return
-            if self._should_yield(iid):
-                with conn.transaction():
-                    self.move(conn, iid, "Paused", "capacity")
-                    conn.execute("UPDATE job SET status='queued', holder=NULL WHERE id=%s", (job_id,))
+            except Exception as e:
+                if self._is_down(e):
+                    raise
+                self._fail(iid, job_id, stage, e)
+                return
+            if self._maybe_yield(iid, job_id):
                 return
 
     def step(self):
@@ -177,9 +275,27 @@ class Worker:
             job = self.claim()
             if not job:
                 return "idle"
-            self.run_job(*job)
+            stop = self._start_heartbeat(job[0])
+            try:
+                self.run_job(*job)
+            except LeaseLost:
+                log.warning("lease lost on job %s; abandoned", job[0])
+            except Exception as e:
+                if self._is_down(e):
+                    raise
+                log.exception("job %s failed", job[0])
+                try:
+                    with self.conn.transaction():
+                        self.conn.execute(f"UPDATE job SET status='failed' WHERE {GUARD}", (job[0], self.id))
+                except Exception:
+                    pass
+            finally:
+                stop()
             return "worked"
-        except DOWN:
+        except Exception as e:
+            if not self._is_down(e):
+                raise
+            log.warning("PostgreSQL unavailable, pausing: %s", e)
             if self.conn is not None:
                 try:
                     self.conn.close()
@@ -191,12 +307,17 @@ class Worker:
     def run_forever(self, poll=1.0, retry=2.0, sweep_every=15.0, stop=lambda: False):
         last_sweep = 0.0
         while not stop():
-            if self.conn is not None and time.monotonic() - last_sweep > sweep_every:
-                try:
+            try:
+                if self.conn is not None and time.monotonic() - last_sweep > sweep_every:
                     sweep(self.conn)
                     last_sweep = time.monotonic()
-                except DOWN:
+                r = self.step()
+            except Exception as e:
+                if self._is_down(e):
                     self.conn = None
-            r = self.step()
+                    r = "paused"
+                else:
+                    log.exception("worker loop error")
+                    r = "paused"
             if r != "worked":
                 self.sleep(retry if r == "paused" else poll)

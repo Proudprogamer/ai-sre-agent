@@ -345,3 +345,168 @@ def test_stored_text_is_masked(db, dsn):
     stored = val(db, "SELECT result::text FROM checkpoint WHERE incident_id=%s AND stage='gather evidence'", i)
     stored += val(db, "SELECT string_agg(coalesce(output_summary,''), ' ') FROM timeline_entry WHERE incident_id=%s", i)
     assert "hunter2hunter2" not in stored and "ghp_abcdefghij" not in stored
+
+
+def ids(db, sql, *a):
+    return db.execute(sql, a).fetchall()
+
+
+def test_heartbeat_thread_keeps_long_stage_alive(db, dsn):
+    i = new_incident(db)
+    seen = []
+
+    def slow(ctx):
+        time.sleep(0.8)  # far longer than the 0.4s stale window below
+        seen.append(sweep(db, 0.4))
+        return {}
+
+    w = Worker(connect_to(dsn), {"gather evidence": slow, "hypotheses and priority": lambda c: {}},
+               worker_id="w1", sleep=lambda s: None, hb_interval=0.1)
+    w.step()
+    assert seen == [[]]
+    assert val(db, "SELECT state FROM incident WHERE id=%s", i) == "AwaitingPriority"
+
+
+def test_stolen_lease_cannot_checkpoint_or_finish(db, dsn):
+    i = new_incident(db)
+
+    def steal(ctx):
+        db.execute("UPDATE job SET holder='thief' WHERE incident_id=%s", (i,))
+        return {}
+
+    make_worker(dsn, {"gather evidence": steal, "hypotheses and priority": lambda c: {}}).step()
+    assert db.execute("SELECT holder, status FROM job WHERE incident_id=%s", (i,)).fetchone() == ("thief", "running")
+    assert val(db, "SELECT count(*) FROM checkpoint WHERE incident_id=%s", i) == 0
+    assert val(db, "SELECT state FROM incident WHERE id=%s", i) == "Investigating"
+    assert val(db, "SELECT count(*) FROM notification WHERE incident_id=%s AND kind='checkpoint_waiting'", i) == 0
+
+
+def test_job_for_stopped_incident_closed_and_unexpected_error_survives(db, dsn):
+    i = new_incident(db)
+    db.execute("UPDATE job SET status='running', holder='w1', heartbeat_at=now()")
+    db.execute("UPDATE incident SET state='Stopped' WHERE id=%s", (i,))
+    assert make_worker(dsn, {}, "w1").step() == "worked"
+    assert val(db, "SELECT status FROM job WHERE incident_id=%s", i) == "done"
+    # an exception outside any stage marks the job failed and the loop carries on
+    j = new_incident(db)
+    w = make_worker(dsn, {})
+    w.move = lambda *a, **k: (_ for _ in ()).throw(RuntimeError("boom"))
+    assert w.step() == "worked"
+    assert val(db, "SELECT status FROM job WHERE incident_id=%s", j) == "failed"
+    assert w.step() == "idle"
+
+
+def test_queued_jobs_of_cancelled_and_stopped_closed(db, dsn):
+    a, b = new_incident(db, state="Cancelled"), new_incident(db, state="Stopped")
+    assert make_worker(dsn, {}).step() == "idle"
+    assert ids(db, "SELECT status FROM job ORDER BY id") == [("done",), ("done",)]
+
+
+def test_cancel_mid_stage_is_not_a_failure(db, dsn):
+    i = new_incident(db)
+
+    def cancel(ctx):
+        db.execute("UPDATE incident SET state='Cancelled' WHERE id=%s", (i,))
+        return {}
+
+    make_worker(dsn, {"gather evidence": lambda c: {}, "hypotheses and priority": cancel}).step()
+    assert val(db, "SELECT status FROM job WHERE incident_id=%s", i) == "done"
+    assert val(db, "SELECT state FROM incident WHERE id=%s", i) == "Cancelled"
+    assert val(db, "SELECT count(*) FROM timeline_entry WHERE incident_id=%s AND action='cancelled during hypotheses and priority'", i) == 1
+    assert val(db, "SELECT count(*) FROM timeline_entry WHERE incident_id=%s AND status='failed'", i) == 0
+
+
+def test_cancel_between_stages_closes_job(db, dsn):
+    i = new_incident(db)
+    log = []
+
+    def first(ctx):
+        log.append("first")
+        return {}
+
+    def second(ctx):
+        log.append("second")
+        return {}
+
+    def cancel_after(ctx):
+        db.execute("UPDATE incident SET state='Cancelled' WHERE id=%s", (i,))
+        return first(ctx)
+
+    make_worker(dsn, {"gather evidence": cancel_after, "hypotheses and priority": second}).step()
+    assert log == ["first"] and val(db, "SELECT status FROM job WHERE incident_id=%s", i) == "done"
+    assert val(db, "SELECT count(*) FROM timeline_entry WHERE incident_id=%s AND action='cancelled before hypotheses and priority'", i) == 1
+
+
+def test_non_outage_operational_error_fails_stage_not_pause(db, dsn):
+    i = new_incident(db)
+
+    def deadlock(ctx):
+        raise psycopg.errors.DeadlockDetected("deadlock")
+
+    w = make_worker(dsn, {"gather evidence": deadlock})
+    assert w.step() == "worked"
+    assert val(db, "SELECT status FROM job WHERE incident_id=%s", i) == "failed"
+    assert w.conn is not None
+
+
+def test_idempotency_key_passed(db, dsn):
+    i = new_incident(db)
+    keys = []
+    make_worker(dsn, {"gather evidence": lambda c: keys.append(c.key) or {}, "hypotheses and priority": lambda c: {}}).step()
+    assert keys == [(i, "gather evidence", 1)]
+
+
+def test_all_stages_checkpointed_finishes_transition(db, dsn):
+    i = new_incident(db, state="Investigating")
+    for s in ("gather evidence", "hypotheses and priority"):
+        db.execute("INSERT INTO checkpoint (incident_id, stage) VALUES (%s,%s)", (i, s))
+    db.execute("UPDATE job SET status='running', holder='w1', heartbeat_at=now()")
+    log = []
+    make_worker(dsn, recorder(log), "w1").step()
+    assert log == []
+    assert val(db, "SELECT state FROM incident WHERE id=%s", i) == "AwaitingPriority"
+    assert val(db, "SELECT status FROM job WHERE incident_id=%s", i) == "done"
+
+
+def test_paused_for_capacity_first_within_priority_band(db, dsn):
+    a = new_incident(db, priority="P3")
+    b = new_incident(db, priority="P3", state="Paused")
+    db.execute("UPDATE incident SET paused_from='Fixing', paused_reason='capacity' WHERE id=%s", (b,))
+    assert claim_as_new_worker(dsn)[1] == b
+
+
+def test_concurrent_claims_one_org_at_most_two_running(db, dsn):
+    for _ in range(6):
+        new_incident(db)
+    got, lock = [], threading.Lock()
+
+    def go(n):
+        j = make_worker(dsn, {}, f"t{n}").claim()
+        with lock:
+            got.append(j)
+
+    ts = [threading.Thread(target=go, args=(n,)) for n in range(6)]
+    [t.start() for t in ts]; [t.join() for t in ts]
+    assert len([j for j in got if j]) == 2
+    assert val(db, "SELECT count(*) FROM job WHERE status='running'") == 2
+
+
+def test_first_runner_to_checkpoint_yields_only_to_strictly_higher(db, dsn):
+    # A (P1) and B (P4) running; P2 arrives. A reaches a checkpoint first and must NOT yield; B then does.
+    a = new_incident(db, priority="P1", state="Fixing")
+    b = new_incident(db, priority="P4", state="Fixing")
+    wa = make_worker(dsn, {}, "wa")
+    ja = wa.claim()
+    seen = {}
+
+    def reproduce(ctx):
+        seen["p2"] = new_incident(db, priority="P2", state="Fixing")
+        seen["a_yields"] = wa._maybe_yield(a, ja[0])  # A hits its checkpoint while B is mid-stage
+        return {}
+
+    wb = make_worker(dsn, {"reproduce": reproduce, "write fix": lambda c: {}, "test": lambda c: {}}, "wb")
+    wb.step()
+    assert seen["a_yields"] is False
+    assert val(db, "SELECT status FROM job WHERE incident_id=%s", a) == "running"
+    assert db.execute("SELECT state, paused_reason FROM incident WHERE id=%s", (b,)).fetchone() == ("Paused", "capacity")
+    assert claim_as_new_worker(dsn)[1] == seen["p2"]
