@@ -34,7 +34,14 @@ The platform never merges or deploys. The MVP's aim is to show that this path wo
 
 - FR-01: After an engineer raises an **Incident**, the platform runs these stages in order: acknowledge; create the **Incident record**; queue the **Incident** when two are already active; gather evidence; form hypotheses and propose a **Priority**; checkpoint 1; reproduce the failure in a **Sandbox**; write the **Fix** on a **Fix branch**; test it; rework on feedback; checkpoint 2. No **Sandbox** work starts before checkpoint 1 is recorded. When no **Fix** can be made, it escalates instead. The platform's work ends at checkpoint 2.
 - FR-02: An engineer can raise an **Incident** from the **Engineer dashboard**, the command line or the HTTP API. Until a monitoring system is connected, this is the only way an **Incident** arrives (D30).
-- FR-04: An **Incident** is created only with **Organization**, affected service, environment, detection time, symptom and source. A request missing a field is rejected with the missing fields named; the platform never guesses.
+- FR-04: When the engineer raises an **Incident**, they type only the symptom, in their own words (for example, "checkout returns errors"). The other fields are filled in as follows:
+  - **Organization:** the MVP's single **Organization**.
+  - **Environment:** defaults to production.
+  - **Detection time:** defaults to now; the engineer can change it.
+  - **Source:** where the report came from, set to "manual, dashboard". Not the cause.
+  - **Affected service:** optional. It defaults to the single registered Flask service, and the platform works out the actual service and component from the evidence.
+
+  A request without a symptom is rejected with the field named. The platform never guesses a symptom. *(Changed from Artifact 4 FR-04, which assumed monitoring alerts would supply these fields; D30.)*
 - FR-05: Evidence is gathered by a fixed step through read-only adapters, in parallel and with timeouts. The sources are Render logs, Render deploys (with commit and time), Render metrics where the free tier allows, and the GitHub diff between the last good and the failing commit. Each item is masked, then stored with its source, query, time and link. Partial results are accepted, and missing sources are listed. The model receives only stored, masked evidence.
 - FR-06: Each hypothesis has an ID, a statement (cause → mechanism → symptom), supporting evidence with links, contradicting evidence, a confidence, a confirming or refuting test, and a status (proposed, testing, confirmed or refuted). Hypotheses are ranked by likelihood, separately from the **Priority**.
 - FR-07: The platform moves from the symptom to an area, then to specific hypotheses, starting from the deploy diff. No hypothesis exists without cited evidence. The diagnosis is the hypothesis confirmed by reproducing the failure in the **Sandbox**.
@@ -67,7 +74,7 @@ The platform never merges or deploys. The MVP's aim is to show that this path wo
 - FR-18: On rejection, the platform records who rejected and why, throws away the **Sandbox**, and asks whether to keep or delete the **Fix branch**. The **Incident** becomes **Fix rejected** and the engineer takes over. A rejection never sends the **Incident** back to the hypotheses.
 - FR-19: After **Fix approved** or **Fix rejected**, the engineer can **Mark recovered** in the dashboard. The platform records who and when and sets the **Incident** to **Recovered**. It does not verify recovery itself.
 - FR-20: The **Engineer dashboard** lists **Incidents** with their state and shows each **Incident's** evidence, hypotheses, timeline and pending checkpoints. It also shows notifications: received, checkpoint waiting, **Paused**, escalated, inconclusive and token-cap warnings. Notifications appear in the dashboard only; the engineer is assumed to be watching it (P5a).
-- FR-21: The incident list (dashboard screen S1) shows every **Incident** with its ID, service, symptom, state, **Priority**, current stage, time raised, what it is waiting on, and a live marker on running **Incidents**. It can be filtered by state, and it raises a new **Incident** through a form with the FR-04 fields.
+- FR-21: The incident list (dashboard screen S1) shows every **Incident** with its ID, service, symptom, state, **Priority**, current stage, time raised, what it is waiting on, and a live marker on running **Incidents**. It can be filtered by state, and it raises a new **Incident** through a form where the engineer types the symptom; the other FR-04 fields are prefilled.
 - FR-22: The incident page header (S2) shows the state, the **Priority**, a stage tracker of the FR-01 stages with the current one highlighted, tokens used against the cap, any **Paused** reason, and the Cancel action (FR-15).
 - FR-23: The Commit view (S2) shows Render's deploy list with the failing deploy and the last good deploy marked, each with its commit SHA, time and a link. It also shows the GitHub diff between those two commits.
 - FR-24: The Hypotheses view (S2) shows each hypothesis with every FR-06 field and its rank, plus the deciding checks with their results. A confirmed, refuted or escalated hypothesis shows why.
@@ -82,7 +89,12 @@ The platform never merges or deploys. The MVP's aim is to show that this path wo
 - NFR-05: Hard ceilings always apply: a timeout on each step, and CPU, memory and time caps on each **Sandbox**. Their values are set at implementation (U13). The MVP has no **Investigation limit**, because no **Human baseline** exists (D32).
 - NFR-06: Spend is counted in tokens per **Incident** and per stage, as reported by the Claude Agent SDK. A warning appears in the dashboard at 80% of the token cap; at the cap the **Incident** **Pauses** and asks the engineer. Spend never exceeds the cap by more than one model call. The cap value is set by calibration (U17).
 - NFR-07: Each **Incident** has its own context, evidence and records; zero evidence from one **Incident** appears in another's record. A higher-**Priority** **Incident** moves ahead only after checkpoint 1. The running **Incident** nearest a checkpoint stops there and waits at the front of the queue, **Paused** for capacity.
-- NFR-08: Credentials and personal data are masked before anything is stored and before anything is sent to the model.
+- NFR-08: Credentials and personal data are masked before anything is stored and before anything is sent to the model. Every evidence item passes three rules:
+  1. **Key names.** A value whose key looks like a secret (`*SECRET*`, `*TOKEN*`, `*PASSWORD*`, `*KEY*`, or similar) is replaced by a short fingerprint. The engineer can see that a value changed without seeing it.
+  2. **Credential formats.** Known formats are masked: GitHub tokens, API keys, bearer tokens and JWTs, passwords inside connection strings, and private-key blocks.
+  3. **Personal data.** Email addresses, phone numbers and card numbers are masked.
+
+  The exact pattern list is written in the masking build task, with AC-7 as its gate.
 - NFR-11: For any **Incident**, the platform exposes, live and afterwards:
   - the start and end of each stage, and the current stage and action
   - model call count, durations and tokens
@@ -97,12 +109,26 @@ The platform never merges or deploys. The MVP's aim is to show that this path wo
 - NFR-16: Malformed model output gets 2 attempts: the original, plus a retry stating the error. Then the step escalates. Provider errors, including reaching the plan's usage limit, get about 3 attempts with backoff, then **Pause** and notify (A4 QR-04).
 - NFR-17: An approval request is voided by a new deploy of the service, a stale **Fix branch**, or new evidence. Reminders appear in the dashboard while it waits. The time-based expiry from A4 QR-05 waits for a **Human baseline** (D32).
 - NFR-18: At most 2 **Incidents** are active per **Organization**, and at most 2 **Hypothesis tests** run in parallel per **Incident**. Above a cap, work queues (A4 QR-07).
-- NFR-20: On Render the AI SRE only reads logs, deploys and metrics. It never triggers deploys or changes settings, even though its API key could. On GitHub it reads code and writes only to **Fix branches**. The adapters contain read calls only, apart from the **Fix branch** write.
+- NFR-20: On Render the AI SRE only reads logs, deploys and metrics. It never triggers deploys or changes settings, even though its API key could. On GitHub it reads code and writes only to **Fix branches**. This is enforced in layers:
+  1. **GitHub token.** A fine-grained token limited to the one test repository.
+  2. **GitHub ruleset on `main`.** Direct pushes to `main` are blocked, with no bypass.
+  3. **Render adapter allowlist.** The adapter knows only a fixed list of GET requests (logs, deploys, metrics). Any other method or path is refused in code before it is sent, because Render API keys cannot be limited to reading.
+  4. **Push allowlist.** Platform code pushes only to branches named `fix/*`.
+  5. **Model access (NFR-22).** The model never holds a token: it gets no Bash, no web, and no credentials in its environment.
+  6. **Sandbox (NFR-21).** The **Sandbox** has no network and no mounted credentials.
+
+  Every outgoing call is logged, and AC-18 checks the log against the allowlists.
 - NFR-21: Each **Hypothesis test** runs in its own Docker container on its own git worktree (one clone; no full copy). The container has no network access, CPU and memory caps, and a time limit. It is removed, together with the worktree, at checkpoint 2 or on cancel.
 - NFR-22: Every model call goes through one platform function (`call_model`), which enforces NFR-06, NFR-15 and NFR-16, validates output against the stage's schema, and records the call in the timeline. Allowed model tools by stage:
   - Hypotheses, **Priority** and deciding checks: no tools.
-  - Writing the failing test and the **Fix**: Read and Edit, limited to that **Hypothesis test's** worktree.
+  - Writing the failing test and the **Fix**: Read and Edit, limited to that **Hypothesis test's** worktree. A pre-tool-use check refuses any path outside the worktree and enforces NFR-24.
   - Never Bash or web access. Tests run only in the **Sandbox**, started by the platform.
+- NFR-24: Tests are read-only to the model while it writes a **Fix**:
+  1. The model writes the new reproduction test. The platform runs it, confirms that it fails, and locks it by recording its hash.
+  2. While the **Fix** is written, a pre-tool-use check in the Agent SDK refuses edits to any existing test file and to the locked test.
+  3. At gate time the platform checks that no test file was changed, deleted or skipped. If one was, the attempt fails.
+
+  If an existing test is genuinely wrong, the platform escalates to the engineer instead of editing it.
 - NFR-23: The dashboard refreshes an open **Incident** by polling the API every few seconds (about 3 s), so stage changes, attempts and notifications appear without a reload. Polling is chosen over a streaming connection to keep the MVP simple.
 
 ## Constraints
@@ -119,6 +145,11 @@ The platform never merges or deploys. The MVP's aim is to show that this path wo
   - **Live:** **Real incidents** on the Render test app use the real model.
 
   No synthetic **Incidents** are used.
+- **Build order.** The AI SRE's own safety controls are built as separate, early Genesis tasks, each gated by its acceptance test, before the investigation logic that relies on them:
+  - masking (NFR-08, AC-7)
+  - read-only adapters and the push allowlist (NFR-20, AC-18)
+  - the **Sandbox** and read-only tests (NFR-21, NFR-24, AC-17, AC-22)
+- **Dashboard design first.** The **Engineer dashboard** is first designed in Claude's design canvas, covering screens S1–S4, notifications and the states they show. Dashboard coding tasks start only after the builder approves that design (AC-23). Backend tasks do not wait for it.
 - Changes to Layers 1–4 made during the design are recorded in their artifacts: D29 (**Engineer dashboard**, notifications in it, P5a), D30 (engineer-raised **Incidents** only), D31 (fake models allowed in offline tests) and D32 (no quantification in the MVP).
 
 ## Architecture
@@ -212,7 +243,7 @@ Everything in the AI SRE runs on the builder's machine: the API, the worker, Pos
 
 ## Engineer dashboard
 
-The dashboard lets the engineer see what is going on, which **Incidents** exist, the approvals, the commit each **Incident** relates to, and the hypotheses with their retry loop (FR-20 to FR-27). It is built in React from **affectUI** components (`affectui.com/components`), installed one file each with the shadcn CLI (`npx shadcn@latest add https://www.affectui.com/r/<name>.json`). affectUI requires React 19 and has free and Pro tiers; the tier of each component below is verified before building (O6). Where a chosen component is Pro and Pro is not bought, a free affectUI component or a plain shadcn/ui component is used instead.
+The dashboard lets the engineer see what is going on, which **Incidents** exist, the approvals, the commit each **Incident** relates to, and the hypotheses with their retry loop (FR-20 to FR-27). It is built in React from **affectUI** components (`affectui.com/components`), installed one file each with the shadcn CLI (`npx shadcn@latest add https://www.affectui.com/r/<name>.json`). affectUI requires React 19 and has free (MIT) and Pro tiers. The source of all components listed below, free and Pro alike, is supplied by an affectUI Pro license holder, who extracts each component file with their own agent (O6). Components are copied into the dashboard as single files. The dashboard is designed in Claude's design canvas first and coded only after the builder approves the design.
 
 ### Screens
 
@@ -268,21 +299,20 @@ These were deliberately not designed, to avoid overengineering. Each is logged s
 - **Live push to the dashboard** (streaming). It polls instead (NFR-23).
 - Mobile layout, an accessibility audit, translation, and search across **Incidents**.
 - Monitoring the AI SRE's own health beyond NFR-11's per-**Incident** measurements.
-- **Read-only protection of the existing test files** from the model during **Fix** writing. It is listed as a risk mitigation to consider.
 
 ## Acceptance criteria
 
 - AC-1: Incident A (configuration regression) on the Render test app. The config cause is found and cited, a **Fix** passes the three gates, and the engineer approves it. After merging and deploying, the engineer marks it recovered, and the timeline shows every FR-01 stage in order.
 - AC-2: Incident B (code regression) on the Render test app. The code cause is found, the failing test turns passing in the **Sandbox**, the **Fix** is approved, and the **Incident** is marked recovered.
 - AC-3: Incident C (insufficient evidence, logging switched off for the failing path). The outcome is inconclusive, zero **Fix branches** are created, and the dashboard shows the escalation with the missing evidence listed.
-- AC-4: A submission missing any mandatory field (FR-04) is rejected with the field named, and no **Incident record** is created.
+- AC-4: A submission without a symptom is rejected with the field named, and no **Incident record** is created. A submission with only a symptom creates an **Incident** with the other FR-04 fields prefilled.
 - AC-5: Killing the worker during the evidence stage and again during the **Sandbox** stage resumes the **Incident** from its last checkpoint. No completed stage re-runs, and there is no second **Fix branch** and no duplicate notification.
 - AC-6: Stopping PostgreSQL during two active **Incidents** produces zero side-effecting actions while it is down, and both resume from their last checkpoint.
 - AC-7: Fake credentials planted in the test app's logs are absent from the platform's storage and from every model request.
 - AC-8: With the Render adapter slowed, the circuit breaker opens, the **Incident record** states the degradation, and no progress is reported for a step that is not progressing.
 - AC-9: Offline, with the fake model, a timeout, a provider error, a usage-limit error and malformed output each produce exactly the attempts and outcome that NFR-15 and NFR-16 require.
 - AC-10: A deliberately wrong **Fix** fails a gate and never reaches checkpoint 2.
-- AC-11: Approving with a commit that does not match the tested commit is refused. Pushing a new commit after approval voids the approval.
+- AC-11: The platform pushes a rework commit to the **Fix branch** while an older commit is on screen. Approving the older commit is then refused, and the engineer is shown the new one. An accepted approval records the exact commit it covers. The platform does not watch the branch after approval; enforcing approval on later commits comes with pull requests (O1).
 - AC-12: Rejecting a **Fix** sets **Fix rejected**, throws away the **Sandbox**, and never returns the **Incident** to the hypotheses.
 - AC-13: Cancelling mid-investigation stops all platform actions, sets **Cancelled**, and refuses a resume. This is tested once keeping and once deleting the **Fix branch**.
 - AC-14: With two **Incidents** running, a third verified at a higher **Priority** starts after one running **Incident** reaches a checkpoint, and the moved **Incident** resumes next from that checkpoint.
@@ -297,18 +327,20 @@ These were deliberately not designed, to avoid overengineering. Each is logged s
   - The Attempts view shows each attempt's commit, gate results and retry reason.
   - The Timeline view matches the exported timeline.
 - AC-20: Checkpoint 1 and checkpoint 2 can each be completed in the dashboard (S3, S4), and every choice is recorded in the timeline. No checkpoint offers "always allow", and none expires into an automatic decision.
+- AC-22: During **Fix** writing, an attempt by the model to edit an existing test file or the locked reproduction test is refused. An attempt whose commit changes, deletes or skips any test file fails its gates.
+- AC-23: A design of the **Engineer dashboard** made in Claude's design canvas is approved by the builder before any dashboard coding task starts.
 - AC-21: A notification appears in the dashboard within a few seconds for each event: received, checkpoint waiting, **Paused**, escalated and inconclusive.
 
 ## Risks
 
 - **Render free-tier access is unverified.** Log and metric reads through Render's API on a free Hobby workspace may be limited. Mitigation: verify first. If blocked, run the test app locally and record a **Real incident** exception.
 - **The Pro plan's usage limits can stop an investigation mid-way.** Mitigation: treat it as provider unavailable, **Pause** and notify (A2 P3, NFR-16). Keep offline tests on the fake model.
-- **The model may game the tests.** Published studies show coding agents editing tests to make them pass. Mitigation: gate 1 uses the failing test written before the **Fix**, and the existing suite must still pass. Consider making existing tests read-only to the model during implementation.
+- **The model may game the tests.** Published studies show coding agents editing tests to make them pass. Mitigation: gate 1 uses the failing test written before the **Fix**, the existing suite must still pass, and tests are read-only to the model while it writes the **Fix** (NFR-24, AC-22).
 - **The engineer is assumed to be watching the dashboard (P5a).** If not, checkpoints wait unnoticed. Accepted for the MVP; notifications outside the dashboard are O2.
 - **A failure may not be reproducible in a Sandbox (P6).** That is an **Architecture break**: the platform escalates instead of producing an unproven **Fix**.
 - **Configuration regressions (Incident A).** Production environment values are not in git and the platform never sees them, so the cause may be hard to see and the real fix may lie outside the **Fix branch** (O4).
 - **Logs may be missing or past retention (P1, P2).** Incident C exercises this path.
-- **affectUI Pro cost and React 19.** Some chosen components, including the Approval Card, are Pro ($249 one-time, individual). Mitigation: verify each component's tier first (O6), and use free affectUI or plain shadcn/ui components otherwise. Start the dashboard on React 19.
+- **affectUI Pro source supplied by a Pro license holder.** Mitigation: confirm the license terms allow it. If a component cannot be supplied, use a free affectUI or plain shadcn/ui component instead. Start the dashboard on React 19.
 - **affectUI defaults that clash with the checkpoints.** The Approval Card can auto-deny on a countdown and offer "always allow". Mitigation: both are turned off (FR-26, AC-20).
 - **Incident data goes to an external model provider.** This is an accepted risk (A2, D9), reduced by masking (NFR-08).
 
@@ -319,6 +351,6 @@ These were deliberately not designed, to avoid overengineering. Each is logged s
 - O3: Alerts from a monitoring system (A4 FR-03, NFR-01, NFR-04).
 - O4: How the AI SRE sees a configuration change, and what the **Fix** holds when the real fix is a production environment value. The proposed direction is to reproduce in the **Sandbox** by varying development config values until the production error signature matches. Decided while testing the MVP's **Incidents**.
 - O5: How the platform reaches a model in production. The Claude Agent SDK on the Pro plan is for the MVP only.
-- O6: Whether to buy affectUI Pro, and the free or Pro tier of each component in the Engineer dashboard table. Settled before the dashboard tasks start.
+- O6: Receiving the source of the 30 affectUI components in the Engineer dashboard table from a Pro license holder, through the extraction prompt. Settled before the dashboard coding tasks start.
 - U13: Values for the per-step timeouts and the **Sandbox** CPU, memory and time caps. Set at implementation.
 - U17: The token cap per **Incident** and per stage. Set by calibration on the demo **Incidents**.
