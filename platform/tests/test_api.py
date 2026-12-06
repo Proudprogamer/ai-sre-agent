@@ -140,3 +140,45 @@ def test_notifications(client, db):
 def test_cli_raise(dsn, db):
     i = api.raise_incident("cli symptom", service="svc", dsn=dsn)
     assert db.execute("SELECT source, affected_service FROM incident WHERE id=%s", (i,)).fetchone() == ("manual, cli", "svc")
+
+
+def test_create_app_without_dsn_uses_database_url(dsn, monkeypatch):
+    monkeypatch.setenv("DATABASE_URL", dsn)
+    c = api.create_app().test_client()
+    i = raise_one(c, "env dsn")
+    assert i in [r["id"] for r in c.get("/incidents").get_json()]
+    assert c.get(f"/incidents/{i}").get_json()["symptom"] == "env dsn"
+    assert c.get(f"/incidents/{i}/timeline").status_code == 200
+    assert c.get("/notifications").status_code == 200
+
+
+def test_bad_bodies(client, db):
+    before = count(db, "incident")
+    for raw in ("[1]", '"x"', "null", "not json"):
+        r = client.post("/incidents", data=raw, content_type="application/json")
+        assert r.status_code == 400 and r.get_json()["field"] in ("body", "symptom")
+    assert client.post("/incidents", json=[1]).get_json()["field"] == "body"
+    assert client.post("/incidents", json={"symptom": "x" * 2001}).get_json()["field"] == "symptom"
+    assert client.post("/incidents", json={"symptom": "a\x00b"}).get_json()["field"] == "symptom"
+    for f in ("affected_service", "service", "environment", "detected_at"):
+        r = client.post("/incidents", json={"symptom": "x", f: 5})
+        assert r.status_code == 400 and r.get_json()["field"] in (f, "affected_service")
+    assert count(db, "incident") == before
+
+
+def test_blank_optionals_use_defaults(client):
+    i = raise_one(client, affected_service="  ", environment="")
+    d = client.get(f"/incidents/{i}").get_json()
+    assert d["affected_service"] == api.SERVICE and d["environment"] == "production"
+
+
+def test_too_large_and_json_errors(client):
+    r = client.post("/incidents", data="x" * 70000, content_type="application/json")
+    assert r.status_code == 413 and r.is_json and "error" in r.get_json()
+    r = client.get("/nope")
+    assert r.status_code == 404 and r.is_json and "error" in r.get_json()
+
+
+def test_empty_state_filter_means_all(client):
+    i = raise_one(client)
+    assert i in [r["id"] for r in client.get("/incidents?state=").get_json()]

@@ -2,14 +2,16 @@ import os
 from datetime import datetime
 
 import psycopg
+from werkzeug.exceptions import HTTPException
 from flask import Flask, jsonify, request
 from flask.json.provider import DefaultJSONProvider
 from psycopg.rows import dict_row
 
-from aisre.db import connect
+from aisre.db import DEFAULT_URL
 
 ORG = os.environ.get("AISRE_ORG", "demo-org")
 SERVICE = os.environ.get("AISRE_SERVICE", "test-app")
+MAX_SYMPTOM = 2000
 SOURCES = ("manual, dashboard", "manual, cli", "manual, api")
 NOTIFICATION_KINDS = ("received", "checkpoint_waiting", "paused", "escalated", "inconclusive", "token_warning")
 
@@ -19,11 +21,31 @@ class BadInput(Exception):
         self.error, self.field = error, field
 
 
+def _conn(dsn=None):
+    return psycopg.connect(dsn or os.environ.get("DATABASE_URL", DEFAULT_URL), row_factory=dict_row, autocommit=True)
+
+
+def _text(value, field):
+    """Optional string field: None/blank -> None; non-str or NUL -> BadInput."""
+    if value is None:
+        return None
+    if not isinstance(value, str):
+        raise BadInput(f"{field} must be a string", field)
+    if "\x00" in value:
+        raise BadInput(f"{field} must not contain NUL bytes", field)
+    return value.strip() or None
+
+
 def create_incident(conn, symptom, service=None, detected_at=None, source="manual, dashboard", environment=None):
     """Insert incident + job + timeline + 'received' notification in one transaction. Returns id."""
-    symptom = (symptom or "").strip() if isinstance(symptom, str) or symptom is None else ""
+    symptom = _text(symptom, "symptom")
     if not symptom:
         raise BadInput("symptom is required", "symptom")
+    if len(symptom) > MAX_SYMPTOM:
+        raise BadInput(f"symptom is longer than {MAX_SYMPTOM} characters", "symptom")
+    service, environment = _text(service, "affected_service"), _text(environment, "environment")
+    if detected_at is not None and not isinstance(detected_at, str):
+        raise BadInput("detected_at must be an ISO time string", "detected_at")
     if source not in SOURCES:
         raise BadInput(f"source must be one of {SOURCES}", "source")
     if isinstance(detected_at, str):
@@ -36,7 +58,7 @@ def create_incident(conn, symptom, service=None, detected_at=None, source="manua
             "INSERT INTO incident (symptom, organization, environment, detected_at, source, affected_service, state, current_stage) "
             "VALUES (%s,%s,%s,COALESCE(%s, now()),%s,%s,'Queued','queue') RETURNING id",
             (symptom, ORG, environment or "production", detected_at, source, service or SERVICE),
-        ).fetchone()[0]
+        ).fetchone()["id"]
         conn.execute("INSERT INTO job (incident_id, status) VALUES (%s,'queued')", (iid,))
         for stage in ("acknowledge", "create record", "queue"):
             conn.execute(
@@ -47,7 +69,7 @@ def create_incident(conn, symptom, service=None, detected_at=None, source="manua
 
 
 def raise_incident(symptom, service=None, detected_at=None, dsn=None):
-    with (psycopg.connect(dsn) if dsn else connect()) as conn:
+    with _conn(dsn) as conn:
         return create_incident(conn, symptom, service, detected_at, source="manual, cli")
 
 
@@ -70,9 +92,17 @@ class _Json(DefaultJSONProvider):
 def create_app(dsn=None):
     app = Flask(__name__)
     app.json = _Json(app)
+    app.config["MAX_CONTENT_LENGTH"] = 64 * 1024
+
+    @app.errorhandler(Exception)
+    def any_error(e):
+        if isinstance(e, HTTPException):
+            return jsonify(error=e.description), e.code
+        app.logger.exception("unhandled")
+        return jsonify(error="internal error"), 500
 
     def db():
-        return psycopg.connect(dsn, row_factory=dict_row, autocommit=True) if dsn else connect()
+        return _conn(dsn)
 
     def q(sql, args=()):
         with db() as c:
@@ -87,15 +117,20 @@ def create_app(dsn=None):
 
     @app.post("/incidents")
     def post_incident():
-        b = request.get_json(silent=True) or {}
-        with psycopg.connect(dsn) if dsn else connect() as c:
-            iid = create_incident(c, b.get("symptom"), b.get("affected_service") or b.get("service"),
+        b = request.get_json(silent=True)
+        if not isinstance(b, dict):
+            raise BadInput("body must be a JSON object", "body")
+        service = b.get("affected_service")
+        if service is None:
+            service = b.get("service")
+        with _conn(dsn) as c:
+            iid = create_incident(c, b.get("symptom"), service,
                                   b.get("detected_at"), b.get("source") or "manual, dashboard", b.get("environment"))
         return jsonify(id=iid, status="accepted"), 202
 
     @app.get("/incidents")
     def list_incidents():
-        st = request.args.get("state")
+        st = request.args.get("state") or None
         rows = q("SELECT id, affected_service AS service, symptom, state, proposed_priority, verified_priority, "
                  "current_stage, created_at AS raised_at, paused_reason FROM incident "
                  "WHERE (%s::text IS NULL OR state=%s) ORDER BY id DESC", (st, st))
