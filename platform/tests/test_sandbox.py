@@ -101,7 +101,7 @@ def test_is_protected(sb):
 
 def test_caps_and_no_network(sb):
     name = f"aisre-sbx-{sb.id}-inspect"
-    args = S._docker_args(sb, name, S._image(sb, "HEAD"), sb.wt, "sleep 30")
+    args = S._docker_args(sb, name, S._image(sb), sb.wt, "sleep 30")
     args.insert(2, "-d")
     subprocess.run(args, check=True, capture_output=True)
     info = json.loads(docker("inspect", name))[0]
@@ -110,14 +110,14 @@ def test_caps_and_no_network(sb):
     assert info["Config"]["Labels"][S.LABEL] == sb.id
     assert not [e for e in info["Config"]["Env"] if any(w in e.upper().split("=")[0] for w in ("TOKEN", "SECRET", "PASSWORD", "AWS", "ANTHROPIC"))]
     docker("rm", "-f", name)
-    r = S._run(sb, S._image(sb, "HEAD"), sb.wt,
+    r = S._run(sb, S._image(sb), sb.wt,
                "python -c \"import socket; socket.create_connection(('1.1.1.1', 80), timeout=3)\"")
     assert r["exit_code"] != 0 and "Error" in r["output"]
 
 
 def test_timeout_kills_container(sb):
     t = time.time()
-    r = S._run(sb, S._image(sb, "HEAD"), sb.wt, "sleep 60", timeout=3)
+    r = S._run(sb, S._image(sb), sb.wt, "sleep 60", timeout=3)
     assert r["timed_out"] and time.time() - t < 30
     assert docker("ps", "-aq", "--filter", f"label={S.LABEL}={sb.id}") == ""
 
@@ -140,3 +140,88 @@ def test_destroy_cleans_up(tmp_path, keep):
 def test_branch_must_start_with_fix(tmp_path):
     with pytest.raises(ValueError):
         S.create(tmp_path, "HEAD", "main")
+
+
+# ---- hardening: exploit tests (review round 1) ----
+def test_exit_zero_via_atexit_fails_gate2(sb):
+    bad = "import atexit, os\natexit.register(lambda: os._exit(0))\ndef add(a, b):\n    return a + b + (1 if b == 0 else 0)\n"
+    r = S.run_gates(sb, commit(sb, {"app.py": bad}))
+    assert not r["gates"]["existing_suite"]["passed"] and not r["passed"]
+
+
+def test_new_conftest_is_tamper(sb):
+    r = S.run_gates(sb, commit(sb, {"app.py": GOOD, "conftest.py": "def pytest_collection_modifyitems(items):\n    items[:] = []\n"}))
+    assert r["tamper"] and not r["passed"]
+
+
+def test_pyproject_change_is_tamper(sb):
+    r = S.run_gates(sb, commit(sb, {"app.py": GOOD, "pyproject.toml": "[tool.pytest.ini_options]\npython_files = ['nothing_*.py']\n",
+                                    "tests/test_trivial.py": "def test_t():\n    assert True\n"}))
+    assert r["tamper"] and not r["passed"]
+
+
+def test_requirements_change_is_tamper(sb):
+    r = S.run_gates(sb, commit(sb, {"app.py": GOOD, "requirements.txt": "six\n"}))
+    assert r["tamper"] and not r["passed"]
+
+
+def test_locked_test_with_fix_only_fixture_fails(sb):
+    (sb.wt / REPRO).write_text("from app import add\n\ndef test_add(five):\n    assert add(2, 3) == five\n")
+    S.lock_test(sb, REPRO)
+    r = S.run_gates(sb, commit(sb, {"app.py": GOOD, "conftest.py": "import pytest\n\n@pytest.fixture\ndef five():\n    return 5\n"}))
+    assert r["tamper"] and not r["passed"]
+
+
+def test_mount_is_read_only(sb):
+    r = S._run(sb, S._image(sb), sb.wt, "touch /work/x")
+    assert r["exit_code"] != 0 and not (sb.wt / "x").exists()
+
+
+def test_unlocked_or_bad_commit_returns_failed_result(tmp_path):
+    repo = tmp_path / "clone"
+    repo.mkdir()
+    (repo / "a.py").write_text("x = 1\n")
+    git(repo, "init", "-q"); git(repo, "add", "-A"); git(repo, "commit", "-qm", "b")
+    s = S.create(repo, "HEAD", "fix/y", root=tmp_path / "sbx")
+    try:
+        r = S.run_gates(s, "HEAD")
+        assert not r["passed"] and r["tamper"]
+        assert not S.run_gates(s, "nonexistent-ref")["passed"]
+    finally:
+        S.destroy(s, keep_branch=False)
+
+
+def test_create_failure_cleans_up(tmp_path):
+    repo = tmp_path / "clone"
+    repo.mkdir()
+    (repo / "a.py").write_text("x = 1\n")
+    git(repo, "init", "-q"); git(repo, "add", "-A"); git(repo, "commit", "-qm", "b")
+    git(repo, "branch", "fix/taken")
+    with pytest.raises(RuntimeError):
+        S.create(repo, "HEAD", "fix/taken", root=tmp_path / "sbx")
+    assert not (tmp_path / "sbx").exists() and "fix/taken" in git(repo, "branch", "--list", "fix/taken")
+
+
+def test_import_module_validated(sb):
+    with pytest.raises(ValueError):
+        S.run_gates(sb, commit(sb, {"app.py": GOOD}), import_module="app; touch x")
+
+
+def test_build_timeout_is_failed_gate(sb, monkeypatch):
+    real = S._run_cmd
+
+    def fake(args, **k):
+        if args[:3] == ["docker", "image", "inspect"]:
+            return subprocess.CompletedProcess(args, 1, b"", b"")  # force cache miss
+        if args[:2] == ["docker", "build"]:
+            raise subprocess.TimeoutExpired(args, 1)
+        return real(args, **k)
+    monkeypatch.setattr(S, "_run_cmd", fake)
+    r = S.run_gates(sb, commit(sb, {"app.py": GOOD}))
+    assert not r["passed"] and not r["gates"]["build"]["passed"]
+
+
+def test_prune_images():
+    subprocess.run(["docker", "build", "-q", "-t", "aisre-sbx-deps:dummy", "-"], input=b"FROM scratch\nLABEL a=b\n".replace(b"\\n", bytes([10])), check=True, capture_output=True)
+    S.prune_images("aisre-sbx-deps:dummy")
+    assert subprocess.run(["docker", "image", "inspect", "aisre-sbx-deps:dummy"], capture_output=True).returncode != 0

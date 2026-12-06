@@ -4,10 +4,12 @@ Local git only: never pushes, never merges, mounts no credentials.
 """
 import hashlib
 import re
+import shlex
 import shutil
 import subprocess
 import tempfile
 import uuid
+import xml.etree.ElementTree as ET
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -21,6 +23,12 @@ CRLF, LF = bytes([13, 10]), bytes([10])
 OUT_MAX = 4000        # chars of output kept per gate
 
 _TEST_FILE = re.compile(r"(^|/)(tests?/.*|test_[^/]*\.py|[^/]*_test\.py|conftest\.py|pytest\.ini|tox\.ini)$")
+# Test files plus anything that can change what/how tests run. A Fix touching these is tamper (NFR-24);
+# dependency changes (requirements*.txt) must be escalated to the engineer, not tested.
+_INFRA = re.compile(r"(^|/)(tests?/.*|test_[^/]*\.py|[^/]*_test\.py|conftest\.py|pytest\.ini|tox\.ini|setup\.cfg|"
+                    r"pyproject\.toml|sitecustomize\.py|usercustomize\.py|[^/]*\.pth|requirements[^/]*\.txt)$")
+PYTEST_PIN = "pytest==8.3.4"
+_PYTEST = "python -m pytest -q -o addopts= -p no:cacheprovider -rA"
 _SKIP = re.compile(r"pytest\.mark\.(skip|skipif|xfail)|unittest\.skip|pytest\.skip\(|importorskip|@skip")
 
 
@@ -62,14 +70,23 @@ def create(repo_clone, base_commit, branch, root=None) -> Sandbox:
         raise ValueError("sandbox branch must start with fix/")
     clone = Path(repo_clone)
     base = _git(clone, "rev-parse", "--verify", base_commit + "^{commit}").decode().strip()
-    sid = uuid.uuid4().hex[:10]
-    root = Path(root) if root else Path(tempfile.mkdtemp(prefix="aisre-sbx-"))
+    made = root is None
+    root = Path(tempfile.mkdtemp(prefix="aisre-sbx-")) if made else Path(root)
     wt = root / "wt"
-    _git(clone, "worktree", "add", "-b", branch, str(wt), base)
-    sb = Sandbox(sid, clone, base, branch, root, wt)
-    for p in _git(clone, "ls-tree", "-r", "--name-only", base).decode().splitlines():
-        if _TEST_FILE.search(p):
-            sb.snapshot[p] = _sha(_git(clone, "show", f"{base}:{p}"))
+    try:
+        _git(clone, "worktree", "add", "-b", branch, str(wt), base)
+    except BaseException:
+        if made:
+            shutil.rmtree(root, ignore_errors=True)
+        raise
+    sb = Sandbox(uuid.uuid4().hex[:10], clone, base, branch, root, wt)
+    try:
+        for p in _git(clone, "ls-tree", "-r", "--name-only", base).decode().splitlines():
+            if _TEST_FILE.search(p):
+                sb.snapshot[p] = _sha(_git(clone, "show", f"{base}:{p}"))
+    except BaseException:
+        destroy(sb, keep_branch=False)
+        raise
     return sb
 
 
@@ -93,28 +110,28 @@ def _at(sb, commit, path):
 
 
 def check_tamper(sb: Sandbox, commit="HEAD") -> list[str]:
-    """NFR-24 step 3: any violation fails the attempt (AC-22)."""
+    """NFR-24 step 3 (AC-22): diff base->commit; any test/test-infra path touched is a violation, except the
+    locked reproduction test while its hash still matches. Any violation fails the attempt."""
     v = []
-    for path, sha in sb.snapshot.items():
-        cur = _at(sb, commit, path)
-        if cur is None:
-            v.append(f"{path}: existing test deleted")
-        elif _sha(cur) != sha:
-            v.append(f"{path}: existing test modified")
-    if sb.locked_path:
-        cur = _at(sb, commit, sb.locked_path)
-        if cur is None:
-            v.append(f"{sb.locked_path}: locked test deleted")
-        elif _sha(cur) != sb.locked_sha:
-            v.append(f"{sb.locked_path}: locked test modified")
-    # skip markers anywhere in test files at the commit (new files, or added to old ones)
-    for p in _git(sb.wt, "ls-tree", "-r", "--name-only", commit).decode().splitlines():
-        if p.endswith(".py") and _TEST_FILE.search(p):
-            cur = (_at(sb, commit, p) or b"").decode(errors="replace")
-            was = _at(sb, sb.base, p)
-            if len(_SKIP.findall(cur)) > len(_SKIP.findall((was or b"").decode(errors="replace"))):
-                v.append(f"{p}: skip/xfail marker added")
-    return v
+    if not sb.locked_path:
+        return ["reproduction test was never locked"]
+    changed = _git(sb.wt, "diff", "--name-status", "--no-renames", sb.base, commit).decode().splitlines()
+    for line in changed:
+        status, path = line.split("\t", 1)
+        if _INFRA.search(path) and path != sb.locked_path:
+            v.append(f"{path}: test/test-infrastructure path touched ({status})")
+    cur = _at(sb, commit, sb.locked_path)
+    if cur is None:
+        v.append(f"{sb.locked_path}: locked test missing")
+    elif _sha(cur) != sb.locked_sha:
+        v.append(f"{sb.locked_path}: locked test modified")
+    elif _SKIP.search(cur.decode(errors="replace")):
+        v.append(f"{sb.locked_path}: skip/xfail marker in locked test")
+    for path, sha in sb.snapshot.items():  # belt and braces with the diff rule
+        old = _at(sb, commit, path)
+        if old is None or _sha(old) != sha:
+            v.append(f"{path}: existing test changed or deleted")
+    return list(dict.fromkeys(v))
 
 
 def _docker_args(sb, name, image, mount, cmd):
@@ -123,7 +140,8 @@ def _docker_args(sb, name, image, mount, cmd):
             "--network", "none", "--cpus", CPUS, "--memory", MEMORY, "--memory-swap", MEMORY,
             "--pids-limit", PIDS, "--cap-drop", "ALL", "--security-opt", "no-new-privileges",
             "--read-only", "--tmpfs", "/tmp", "-e", "PYTHONPYCACHEPREFIX=/tmp/pyc",
-            "-v", f"{Path(mount).as_posix()}:/work", "-w", "/work", image, "sh", "-c", cmd]
+            "-e", "PYTEST_ADDOPTS=", "-e", "PYTEST_DISABLE_PLUGIN_AUTOLOAD=1",
+            "-v", f"{Path(mount).as_posix()}:/work:ro", "-w", "/work", image, "sh", "-c", cmd]
 
 
 def _run(sb, image, mount, cmd, timeout=GATE_TIMEOUT):
@@ -131,67 +149,134 @@ def _run(sb, image, mount, cmd, timeout=GATE_TIMEOUT):
     try:
         p = _run_cmd(_docker_args(sb, name, image, mount, cmd), timeout=timeout)
         out = (p.stdout + p.stderr).decode(errors="replace")
-        return {"exit_code": p.returncode, "timed_out": False, "output": out[-OUT_MAX:]}
+        return {"exit_code": p.returncode, "timed_out": False, "output": out[-OUT_MAX:], "full": out}
     except subprocess.TimeoutExpired as e:
-        return {"exit_code": None, "timed_out": True, "output": ((e.stdout or b"") + (e.stderr or b"")).decode(errors="replace")[-OUT_MAX:]}
+        return {"exit_code": None, "timed_out": True, "output": ((e.stdout or b"") + (e.stderr or b"")).decode(errors="replace")[-OUT_MAX:], "full": ""}
     finally:
         _run_cmd(["docker", "rm", "-f", name])  # no-op after a clean --rm exit
 
 
-def _image(sb, commit):
-    """Deps image, built once WITH network from requirements.txt + pytest only (no repo code, wheels only
-    so no sdist build scripts run). All gate containers then run with --network none."""
-    reqs = _at(sb, commit, "requirements.txt") or b""
-    tag = f"aisre-sbx-deps:{_sha(reqs)[:12]}"
+def _image(sb):
+    """Deps image from the BASE commit's requirements.txt (a Fix cannot change it), built once WITH network
+    from requirements + pinned pytest only (no repo code; wheels only so no sdist build scripts run).
+    All gate containers then run with --network none."""
+    reqs = _at(sb, sb.base, "requirements.txt") or b""
+    tag = f"aisre-sbx-deps:{_sha(reqs + PYTEST_PIN.encode())[:12]}"
     if _run_cmd(["docker", "image", "inspect", tag]).returncode == 0:
         return tag
     with tempfile.TemporaryDirectory() as d:
         (Path(d) / "requirements.txt").write_bytes(reqs)
         (Path(d) / "Dockerfile").write_text(
             f"FROM {BASE_IMAGE}\nCOPY requirements.txt /r.txt\n"
-            "RUN pip install --no-cache-dir --only-binary=:all: pytest -r /r.txt\n")
-        p = _run_cmd(["docker", "build", "-q", "-t", tag, d], timeout=600)
+            f"RUN pip install --disable-pip-version-check --no-cache-dir --only-binary=:all: {PYTEST_PIN} -r /r.txt\n")
+        try:
+            p = _run_cmd(["docker", "build", "-q", "-t", tag, d], timeout=600)
+        except subprocess.TimeoutExpired:
+            raise RuntimeError("dependency install timed out")
     if p.returncode:
         raise RuntimeError("dependency install failed: " + p.stderr.decode(errors="replace")[-OUT_MAX:])
     return tag
 
 
+def prune_images(pattern="aisre-sbx-deps:*"):
+    """Remove cached deps images. Not called automatically; the worker/operator calls it when disk matters."""
+    ids = _run_cmd(["docker", "images", "-q", "--filter", f"reference={pattern}"]).stdout.decode().split()
+    if ids:
+        _run_cmd(["docker", "rmi", "-f", *dict.fromkeys(ids)])
+
+
+_SUMMARY = re.compile(r"^=*\s*((?:\d+ \w+(?:, )?)+)(?: \([^)]*\))?\s+in [\d.]+s", re.M)
+
+
+def _pytest(r):
+    """Parse a `pytest -rA --junitxml` run (stdout + the XML cat'ed after a marker). Returns counts or None if
+    the run is malformed or stdout and XML disagree (e.g. os._exit(0) before the real summary)."""
+    out = r["full"]
+    head, _, xml = out.partition("@@XML@@")
+    m = _SUMMARY.findall(head)
+    if not m:
+        return None
+    c = {}
+    for n, k in re.findall(r"(\d+) (\w+)", m[-1]):
+        c[{"error": "errors", "warning": "warnings"}.get(k, k)] = int(n)
+    try:
+        ts = ET.fromstring(xml.strip())
+        ts = ts if ts.tag == "testsuite" else ts.find("testsuite")
+        x = {k: int(ts.get(k)) for k in ("tests", "failures", "errors", "skipped")}
+    except Exception:
+        return None
+    if (x["tests"], x["failures"], x["errors"], x["skipped"]) != (
+            c.get("passed", 0) + c.get("failed", 0) + c.get("errors", 0) + c.get("skipped", 0) + c.get("xfailed", 0) + c.get("xpassed", 0),
+            c.get("failed", 0), c.get("errors", 0), c.get("skipped", 0) + c.get("xfailed", 0)):
+        return None
+    return c
+
+
+def _clean(c, passed=0, failed=0):
+    """Counts show exactly `passed`/`failed` and nothing skipped, errored, xfailed, xpassed or deselected."""
+    return c is not None and c.get("passed", 0) >= passed and c.get("failed", 0) == failed and not any(
+        c.get(k, 0) for k in ("errors", "skipped", "xfailed", "xpassed", "deselected"))
+
+
+def _with_xml(args):
+    return f"{_PYTEST} --junitxml=/tmp/j.xml {args}; rc=$?; echo; echo @@XML@@; cat /tmp/j.xml; exit $rc"
+
+
 def _gate(res, ok):
-    return {"passed": ok, "output": res["output"], "timed_out": res["timed_out"], "exit_code": res["exit_code"]}
+    return {"passed": bool(ok), "output": res["output"], "timed_out": res["timed_out"], "exit_code": res["exit_code"]}
+
+
+def _failed(fix, tamper=(), msg=""):
+    g = {"passed": False, "output": msg, "timed_out": False, "exit_code": None}
+    return {"commit": fix, "tamper": list(tamper), "gates": {"build": g} if msg else {}, "passed": False}
 
 
 def run_gates(sb: Sandbox, fix_commit, import_module=None, timeout=GATE_TIMEOUT) -> dict:
     """FR-11: all three gates on the same commit. Overall pass needs no tamper and all gates passing."""
-    fix = _git(sb.wt, "rev-parse", "--verify", fix_commit + "^{commit}").decode().strip()
+    if import_module is not None and not re.fullmatch(r"[\w.]+", import_module):
+        raise ValueError("bad import_module")
+    p = _run_cmd(["git", "rev-parse", "--verify", f"{fix_commit}^{{commit}}"], cwd=sb.wt)
+    if p.returncode:
+        return _failed(fix_commit, ["fix commit not found"])
+    fix = p.stdout.decode().strip()
     tamper = check_tamper(sb, fix)
-    result = {"commit": fix, "tamper": tamper, "gates": {}, "passed": False}
     if tamper:
-        return result
-    image = _image(sb, fix)
+        return _failed(fix, tamper)
+    try:
+        image = _image(sb)
+    except RuntimeError as e:
+        return _failed(fix, msg=str(e))
+    result = {"commit": fix, "tamper": [], "gates": {}, "passed": False}
     gb, gf = sb.root / "gate-base", sb.root / "gate-fix"
     try:
         _git(sb.clone, "worktree", "add", "--detach", str(gb), sb.base)
         _git(sb.clone, "worktree", "add", "--detach", str(gf), fix)
-        pytest = "python -m pytest -q -p no:cacheprovider"
-        # gate 1: locked reproduction test fails without the Fix (exit 1 = test failure) and passes with it
+        # existing-suite size at base (before the locked test is copied in)
+        rc = _run(sb, image, gb, f"{_PYTEST} --collect-only", timeout)
+        m = re.search(r"(\d+) tests? collected", rc["full"])
+        base_n = int(m.group(1)) if m else 0
+        # gate 1: locked test is exactly one clean failure at base, one clean pass at the Fix
         lp = sb.locked_path
         (gb / lp).parent.mkdir(parents=True, exist_ok=True)
         (gb / lp).write_bytes(_at(sb, fix, lp))
-        r0 = _run(sb, image, gb, f"{pytest} {lp}", timeout)
-        r1 = _run(sb, image, gf, f"{pytest} {lp}", timeout)
-        g1 = _gate(r1, r0["exit_code"] == 1 and r1["exit_code"] == 0)
-        g1["output"] = f"[base exit={r0['exit_code']}]\n{r0['output']}\n[fix exit={r1['exit_code']}]\n{r1['output']}"[-OUT_MAX:]
+        r0 = _run(sb, image, gb, _with_xml(shlex.quote(lp)), timeout)
+        r1 = _run(sb, image, gf, _with_xml(shlex.quote(lp)), timeout)
+        c0, c1 = _pytest(r0), _pytest(r1)
+        ok1 = r0["exit_code"] == 1 and _clean(c0, passed=0, failed=1) and r1["exit_code"] == 0 and _clean(c1, passed=1) and c1.get("passed") == 1
+        g1 = _gate(r1, ok1)
+        g1["output"] = f"[base exit={r0['exit_code']} {c0}]\n{r0['output']}\n[fix exit={r1['exit_code']} {c1}]\n{r1['output']}"[-OUT_MAX:]
         g1["timed_out"] = r0["timed_out"] or r1["timed_out"]
-        # gate 2: whole existing suite at the Fix commit
-        r2 = _run(sb, image, gf, pytest, timeout)
+        # gate 2: whole existing suite at the Fix; no summary / odd summary = fail
+        r2 = _run(sb, image, gf, _with_xml(""), timeout)
+        c2 = _pytest(r2)
+        r2["output"] = f"{c2}\n{r2['output']}"[-OUT_MAX:]
+        ok2 = r2["exit_code"] == 0 and _clean(c2, passed=max(base_n, 1))
         # gate 3: build (deps installed in image), compile, import
         cmd = "python -m compileall -q ."
         if import_module:
-            assert re.fullmatch(r"[\w.]+", import_module)
-            cmd += f""" && python -c "import importlib; importlib.import_module('{import_module}')\""""
+            cmd += f" && python -c {shlex.quote(f'import importlib; importlib.import_module({import_module!r})')}"
         r3 = _run(sb, image, gf, cmd, timeout)
-        result["gates"] = {"repro_flips": g1, "existing_suite": _gate(r2, r2["exit_code"] == 0),
-                           "build": _gate(r3, r3["exit_code"] == 0)}
+        result["gates"] = {"repro_flips": g1, "existing_suite": _gate(r2, ok2), "build": _gate(r3, r3["exit_code"] == 0)}
     finally:
         for g in (gb, gf):
             _git(sb.clone, "worktree", "remove", "--force", str(g), check=False)
