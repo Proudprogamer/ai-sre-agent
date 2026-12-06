@@ -3,7 +3,13 @@ import json
 
 import pytest
 
+from aisre import masking
 from aisre.masking import mask, mask_text
+
+
+@pytest.fixture(autouse=True)
+def _key(monkeypatch):
+    monkeypatch.setenv("AISRE_MASK_KEY", "test-key")
 
 GH = "ghp_FAKEFAKEFAKEFAKEFAKEFAKEFAKEFAKE0000"
 PEM = ("-----BEGIN RSA PRIVATE KEY-----\nMIIBOgIBAAJBAKfakefakefakefake\nZmFrZWZha2VmYWtl\n"
@@ -169,3 +175,83 @@ def test_never_raises_on_odd_input():
     assert mask(None) is None and mask(7) == 7
     assert "abc123" not in mask(b"token=abc123")
     assert mask_text(None) == "None"
+
+
+# ---- review fixes ----
+def _gone(text, *secrets):
+    out = mask_text(text)
+    for s in secrets:
+        assert s not in out, out
+    assert "[MASKED:" in out
+    assert mask_text(out) == out
+    return out
+
+
+@pytest.mark.parametrize("text,secret", [
+    ("run app --password hunter2 --verbose", "hunter2"),
+    ("run app --token abc123 --verbose", "abc123"),
+    ("run app --api-key 'abc 123' x", "abc 123"),
+    ("run app --secret=abc123", "abc123"),
+    ("Authorization: Token abc123xyz", "abc123xyz"),
+    ("Authorization: Digest abc123xyz", "abc123xyz"),
+    ("x DB_PASS=hunter2", "hunter2"),
+    ("x PASSPHRASE=hunter2", "hunter2"),
+    ("x X-Amz-Signature=abc123", "abc123"),
+    ("x private: abc123", "abc123"),
+    ("x salt=abc123", "abc123"),
+    ("x bearer=abc123", "abc123"),
+    ('x password="[MASKED:sha256:deadbeef] realsecret"', "realsecret"),
+    ("password=[MASKED: y] hunter2", "hunter2"),
+    ("postgres://u:pa/ss@host/db", "pa/ss"),
+    ("postgres://u:p@ss@db.example.com/x", "p@ss"),
+    ('x password="abc def', "def"),
+    ('{"password": "zq\\"xw"}', "xw"),
+    ("PASSWORD=ab;cd\nOTHER=1", "cd"),
+    ("a%40example.com", "a%40example"),
+    ("A%40EXAMPLE.COM", "A%40EXAMPLE"),
+    ("g AIza" + "SyA1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q", "AIzaSy"),
+    ("g glpat-" + "a1B2c3D4e5F6g7H8i9J0", "glpat-a1B2"),
+    ("g whsec_" + "a1B2c3D4e5F6g7H8", "whsec_a1B2"),
+    ("g npm_" + "a1B2c3D4e5F6g7H8i9J0k1L2m3N4o5P6q7R8", "npm_a1B2"),
+])
+def test_review_leaks_closed(text, secret):
+    _gone(text, secret)
+    assert "\nOTHER=1" not in text or "OTHER=1" in mask_text(text)
+
+
+def test_review_dict_bypass_and_json_validity():
+    out = mask({"password": "[MASKED: y] hunter2"})
+    assert "hunter2" not in json.dumps(out)
+    assert json.loads(mask_text('{"password": "zq\\"xw", "n": 1}'))["n"] == 1
+    assert mask_text("?token=abc&page=2").endswith("&page=2")
+    assert json.loads(mask_text('{"token":"a1","page":2}'))["page"] == 2
+
+
+@pytest.mark.parametrize("text", [
+    "lodash@4.17.21", "flask@3.0.0 requests@2.31.0",
+    "password: false", "token=null", "SECRET=None", "SESSION_TTL=300", "TOKEN_LENGTH=32",
+    "COOKIE_NAME=sid", "AUTH_HEADER=X-Auth", "KEY_PREFIX=app", "SESSION_TIMEOUT=30",
+    "deadbeef4111111111111111", "4111111111111111abc",
+])
+def test_review_over_masking_relaxed(text):
+    assert mask_text(text) == text
+
+
+def test_review_dict_exemptions():
+    d = {"token": None, "secret": True, "password": "false", "tokens": 1234, "SESSION_TTL": 300,
+         "cookie_name": "sid", "auth_header": "X-Auth"}
+    assert mask(d) == d
+
+
+def test_review_hmac_key_and_home_file(monkeypatch, tmp_path):
+    a = mask_text("password=hunter2")
+    monkeypatch.setenv("AISRE_MASK_KEY", "other-key")
+    assert mask_text("password=hunter2") != a
+    monkeypatch.delenv("AISRE_MASK_KEY")
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("USERPROFILE", str(tmp_path))
+    monkeypatch.setattr(masking, "_FILEKEY", None)
+    b = mask_text("password=hunter2")
+    assert (tmp_path / ".aisre" / "mask.key").exists()
+    monkeypatch.setattr(masking, "_FILEKEY", None)  # re-read from file
+    assert mask_text("password=hunter2") == b
