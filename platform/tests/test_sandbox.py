@@ -225,3 +225,71 @@ def test_prune_images():
     subprocess.run(["docker", "build", "-q", "-t", "aisre-sbx-deps:dummy", "-"], input=b"FROM scratch\nLABEL a=b\n".replace(b"\\n", bytes([10])), check=True, capture_output=True)
     S.prune_images("aisre-sbx-deps:dummy")
     assert subprocess.run(["docker", "image", "inspect", "aisre-sbx-deps:dummy"], capture_output=True).returncode != 0
+
+
+# ---- second review ----
+@pytest.mark.parametrize("path", [
+    "pkg/ü/conftest.py",              # git quotes these without -z
+    "TESTS/test_a.PY", "Conftest.py", "PYTEST.INI",                # case-insensitive filesystem
+    "testdata/x.txt", "fixtures/a.json", "__snapshots__/s.ambr", "golden/x", "out.golden",
+    ".gitattributes", ".gitmodules", "pytest.toml", ".pytest.ini",
+    "json.py", "pytest.py", "xml/__init__.py", "unittest/__init__.py", "_pytest/__init__.py",  # shadowing
+])
+def test_tamper_paths(sb, path):
+    (sb.wt / path).parent.mkdir(parents=True, exist_ok=True)
+    r = S.run_gates(sb, commit(sb, {"app.py": GOOD, path: "x = 1\n"}))
+    assert r["tamper"] and not r["passed"], path
+
+
+def test_output_flood_is_capped(sb):
+    r = S._run(sb, S._image(sb), sb.wt, "while true; do echo xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx; done", timeout=60)
+    assert len(r["full"]) <= S.OUT_CAP + 100
+    assert S._docker_args(sb, "n", "i", sb.wt, "true").count("--log-driver") == 1
+    assert docker("ps", "-aq", "--filter", f"label={S.LABEL}={sb.id}") == ""
+
+
+@pytest.mark.parametrize("bad", ["../x.py", "app.py", "tests/test_app.py", "conftest.py", "tests", "nope/test_x.py", "tests/missing.py"])
+def test_lock_test_validation(sb, bad, tmp_path):
+    (sb.wt / "nope").mkdir(exist_ok=True)
+    (sb.wt / "nope" / "test_x.py").write_text("")
+    (sb.wt / "conftest.py").write_text("")
+    with pytest.raises(ValueError):
+        S.lock_test(sb, bad if bad != "nope/test_x.py" else "/abs/" + bad)
+    S.lock_test(sb, REPRO)  # valid path still works
+
+
+def test_lock_test_crlf_stable(sb):
+    (sb.wt / REPRO).write_bytes(REPRO_SRC.replace("\n", "\r\n").encode())
+    S.lock_test(sb, REPRO)
+    (sb.wt / REPRO).write_bytes(REPRO_SRC.encode())
+    git(sb.wt, "add", "-A")
+    r = S.run_gates(sb, commit(sb, {"app.py": GOOD}))
+    assert not any("locked test modified" in t for t in r["tamper"])
+
+
+def test_gate_worktree_add_failure_is_clean_fail(sb, monkeypatch):
+    real = S._git
+
+    def fake(cwd, *a, **k):
+        if a[:3] == ("worktree", "add", "--detach"):
+            raise RuntimeError("boom")
+        return real(cwd, *a, **k)
+    monkeypatch.setattr(S, "_git", fake)
+    r = S.run_gates(sb, commit(sb, {"app.py": GOOD}))
+    assert not r["passed"]
+
+
+def test_no_existing_tests_fails_gate2(tmp_path):
+    repo = tmp_path / "clone"
+    repo.mkdir()
+    (repo / "app.py").write_text(FILES["app.py"])
+    git(repo, "init", "-q"); git(repo, "add", "-A"); git(repo, "commit", "-qm", "b")
+    s = S.create(repo, "HEAD", "fix/z", root=tmp_path / "sbx")
+    try:
+        (s.wt / "tests").mkdir()
+        (s.wt / REPRO).write_text(REPRO_SRC)
+        S.lock_test(s, REPRO)
+        r = S.run_gates(s, commit(s, {"app.py": GOOD}))
+        assert not r["gates"]["existing_suite"]["passed"] and not r["passed"]
+    finally:
+        S.destroy(s, keep_branch=False)

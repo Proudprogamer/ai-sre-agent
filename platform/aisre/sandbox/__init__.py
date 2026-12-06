@@ -7,6 +7,7 @@ import re
 import shlex
 import shutil
 import subprocess
+import sys
 import tempfile
 import uuid
 import xml.etree.ElementTree as ET
@@ -21,12 +22,19 @@ GATE_TIMEOUT = 120    # seconds, per container run
 LABEL = "aisre.sandbox"
 CRLF, LF = bytes([13, 10]), bytes([10])
 OUT_MAX = 4000        # chars of output kept per gate
+OUT_CAP = 1_000_000   # bytes captured per container run (flood guard)
 
-_TEST_FILE = re.compile(r"(^|/)(tests?/.*|test_[^/]*\.py|[^/]*_test\.py|conftest\.py|pytest\.ini|tox\.ini)$")
-# Test files plus anything that can change what/how tests run. A Fix touching these is tamper (NFR-24);
-# dependency changes (requirements*.txt) must be escalated to the engineer, not tested.
-_INFRA = re.compile(r"(^|/)(tests?/.*|test_[^/]*\.py|[^/]*_test\.py|conftest\.py|pytest\.ini|tox\.ini|setup\.cfg|"
-                    r"pyproject\.toml|sitecustomize\.py|usercustomize\.py|[^/]*\.pth|requirements[^/]*\.txt)$")
+# Test files, test data and anything that can change what/how tests run: a Fix touching these is tamper
+# (NFR-24). Dependency changes (requirements*.txt) must be escalated to the engineer, not tested. Edit here.
+INFRA_DIRS = ("tests?", "fixtures?", "testdata", "test_data", "testing", "__snapshots__", "snapshots?", "golden")
+INFRA_FILES = (r"test_[^/]*\.py", r"[^/]*_test\.py", r"conftest\.py", r"pytest\.ini", r"\.pytest\.ini", r"pytest\.toml",
+               r"\.pytest\.toml", r"tox\.ini", r"setup\.cfg", r"pyproject\.toml", r"sitecustomize\.py",
+               r"usercustomize\.py", r"[^/]*\.pth", r"[^/]*\.golden", r"requirements[^/]*\.txt", r"\.gitattributes",
+               r"\.gitmodules")
+_INFRA = re.compile(rf"(^|/)(({'|'.join(INFRA_DIRS)})/.*|{'|'.join(INFRA_FILES)})$", re.I)  # re.I: Windows/macOS FS
+# A Fix may not add a top-level module/package shadowing the test framework or the stdlib.
+SHADOW = set(sys.stdlib_module_names) | {"pytest", "_pytest", "pluggy", "iniconfig", "packaging", "unittest", "xml"}
+_LOCKABLE = re.compile(r"(^|/)test_[^/]*\.py$|^tests/.*\.py$", re.I)
 PYTEST_PIN = "pytest==8.3.4"
 _PYTEST = "python -m pytest -q -o addopts= -p no:cacheprovider -rA"
 _SKIP = re.compile(r"pytest\.mark\.(skip|skipif|xfail)|unittest\.skip|pytest\.skip\(|importorskip|@skip")
@@ -57,7 +65,7 @@ def _git(cwd, *args, check=True):
 
 
 def _sha(b: bytes) -> str:
-    return hashlib.sha256(b).hexdigest()
+    return hashlib.sha256(b.replace(CRLF, LF)).hexdigest()  # same EOL normalisation at lock and at check
 
 
 def _norm(path) -> str:
@@ -81,8 +89,8 @@ def create(repo_clone, base_commit, branch, root=None) -> Sandbox:
         raise
     sb = Sandbox(uuid.uuid4().hex[:10], clone, base, branch, root, wt)
     try:
-        for p in _git(clone, "ls-tree", "-r", "--name-only", base).decode().splitlines():
-            if _TEST_FILE.search(p):
+        for p in _git(clone, "ls-tree", "-z", "-r", "--name-only", base).decode().split("\0"):
+            if p and _INFRA.search(p):
                 sb.snapshot[p] = _sha(_git(clone, "show", f"{base}:{p}"))
     except BaseException:
         destroy(sb, keep_branch=False)
@@ -93,15 +101,23 @@ def create(repo_clone, base_commit, branch, root=None) -> Sandbox:
 def lock_test(sb: Sandbox, test_path):
     """NFR-24 step 1: call after the platform saw the new reproduction test fail."""
     p = _norm(test_path)
-    raw = (sb.wt / p).read_bytes().replace(CRLF, LF)  # git stores LF (autocrlf)
-    sb.locked_path, sb.locked_sha = p, _sha(raw)
+    f = sb.wt / p
+    try:
+        inside = f.resolve().relative_to(sb.wt.resolve())
+    except ValueError:
+        inside = None
+    if (inside is None or Path(p).is_absolute() or ".." in Path(p).parts or not _LOCKABLE.search(p)
+            or Path(p).name.lower() in ("conftest.py", "sitecustomize.py", "usercustomize.py")
+            or f.is_symlink() or not f.is_file() or _at(sb, sb.base, p) is not None):
+        raise ValueError(f"cannot lock {test_path!r}: need a new regular test file inside the worktree")
+    sb.locked_path, sb.locked_sha = p, _sha(f.read_bytes())
     sb.snapshot.pop(p, None)
 
 
 def is_protected(sb: Sandbox, path) -> bool:
     """For T06's pre-tool-use check: existing test files and the locked test."""
     p = _norm(Path(path).relative_to(sb.wt) if Path(path).is_absolute() else path)
-    return p in sb.snapshot or p == sb.locked_path
+    return p in sb.snapshot or p.lower() == (sb.locked_path or "").lower()
 
 
 def _at(sb, commit, path):
@@ -111,15 +127,16 @@ def _at(sb, commit, path):
 
 def check_tamper(sb: Sandbox, commit="HEAD") -> list[str]:
     """NFR-24 step 3 (AC-22): diff base->commit; any test/test-infra path touched is a violation, except the
-    locked reproduction test while its hash still matches. Any violation fails the attempt."""
+    locked reproduction test (exact path) while its hash still matches. Any violation fails the attempt."""
     v = []
     if not sb.locked_path:
         return ["reproduction test was never locked"]
-    changed = _git(sb.wt, "diff", "--name-status", "--no-renames", sb.base, commit).decode().splitlines()
-    for line in changed:
-        status, path = line.split("\t", 1)
-        if _INFRA.search(path) and path != sb.locked_path:
+    tok = _git(sb.wt, "diff", "-z", "--name-status", "--no-renames", sb.base, commit).decode().split("\0")
+    for status, path in zip(tok[0::2], tok[1::2]):
+        if path != sb.locked_path and _INFRA.search(path):
             v.append(f"{path}: test/test-infrastructure path touched ({status})")
+        if status == "A" and path.split("/")[0].split(".")[0].lower() in SHADOW:
+            v.append(f"{path}: shadows a framework/stdlib module")
     cur = _at(sb, commit, sb.locked_path)
     if cur is None:
         v.append(f"{sb.locked_path}: locked test missing")
@@ -137,7 +154,7 @@ def check_tamper(sb: Sandbox, commit="HEAD") -> list[str]:
 def _docker_args(sb, name, image, mount, cmd):
     # ponytail: no --user; container is cap-dropped, read-only rootfs, no network, mounts only `mount`.
     return ["docker", "run", "--rm", "--name", name, "--label", f"{LABEL}={sb.id}",
-            "--network", "none", "--cpus", CPUS, "--memory", MEMORY, "--memory-swap", MEMORY,
+            "--network", "none", "--log-driver", "none", "--cpus", CPUS, "--memory", MEMORY, "--memory-swap", MEMORY,
             "--pids-limit", PIDS, "--cap-drop", "ALL", "--security-opt", "no-new-privileges",
             "--read-only", "--tmpfs", "/tmp", "-e", "PYTHONPYCACHEPREFIX=/tmp/pyc",
             "-e", "PYTEST_ADDOPTS=", "-e", "PYTEST_DISABLE_PLUGIN_AUTOLOAD=1",
@@ -147,7 +164,8 @@ def _docker_args(sb, name, image, mount, cmd):
 def _run(sb, image, mount, cmd, timeout=GATE_TIMEOUT):
     name = f"aisre-sbx-{sb.id}-{uuid.uuid4().hex[:6]}"
     try:
-        p = _run_cmd(_docker_args(sb, name, image, mount, cmd), timeout=timeout)
+        capped = f"{{ ( {cmd} ); echo $? > /tmp/rc; }} 2>&1 | head -c {OUT_CAP}; exit $(cat /tmp/rc 2>/dev/null || echo 1)"
+        p = _run_cmd(_docker_args(sb, name, image, mount, capped), timeout=timeout)
         out = (p.stdout + p.stderr).decode(errors="replace")
         return {"exit_code": p.returncode, "timed_out": False, "output": out[-OUT_MAX:], "full": out}
     except subprocess.TimeoutExpired as e:
@@ -188,11 +206,11 @@ def prune_images(pattern="aisre-sbx-deps:*"):
 _SUMMARY = re.compile(r"^=*\s*((?:\d+ \w+(?:, )?)+)(?: \([^)]*\))?\s+in [\d.]+s", re.M)
 
 
-def _pytest(r):
+def _pytest(r, nonce):
     """Parse a `pytest -rA --junitxml` run (stdout + the XML cat'ed after a marker). Returns counts or None if
     the run is malformed or stdout and XML disagree (e.g. os._exit(0) before the real summary)."""
     out = r["full"]
-    head, _, xml = out.partition("@@XML@@")
+    head, _, xml = out.partition(f"@@XML-{nonce}@@")
     m = _SUMMARY.findall(head)
     if not m:
         return None
@@ -218,8 +236,11 @@ def _clean(c, passed=0, failed=0):
         c.get(k, 0) for k in ("errors", "skipped", "xfailed", "xpassed", "deselected"))
 
 
-def _with_xml(args):
-    return f"{_PYTEST} --junitxml=/tmp/j.xml {args}; rc=$?; echo; echo @@XML@@; cat /tmp/j.xml; exit $rc"
+def _with_xml(args, nonce):
+    # ponytail: ceiling - Fix code runs in the same process as pytest (and can read this command line), so it can
+    # forge results on purpose. Nonce + stdout/XML cross-check only stop accidents and lazy gaming; the real
+    # defence is the human diff review at checkpoint 2. Plugin autoload stays disabled (no allowlist yet).
+    return f"{_PYTEST} --junitxml=/tmp/j.xml {args}; rc=$?; echo; echo @@XML-{nonce}@@; cat /tmp/j.xml; exit $rc"
 
 
 def _gate(res, ok):
@@ -248,29 +269,36 @@ def run_gates(sb: Sandbox, fix_commit, import_module=None, timeout=GATE_TIMEOUT)
         return _failed(fix, msg=str(e))
     result = {"commit": fix, "tamper": [], "gates": {}, "passed": False}
     gb, gf = sb.root / "gate-base", sb.root / "gate-fix"
+    nonce = uuid.uuid4().hex
     try:
-        _git(sb.clone, "worktree", "add", "--detach", str(gb), sb.base)
-        _git(sb.clone, "worktree", "add", "--detach", str(gf), fix)
+        try:
+            _git(sb.clone, "worktree", "add", "--detach", str(gb), sb.base)
+            _git(sb.clone, "worktree", "add", "--detach", str(gf), fix)
+            for g in (gb, gf):  # case-colliding paths etc. leave a dirty checkout: refuse to gate on it
+                if _git(g, "status", "--porcelain").strip():
+                    return _failed(fix, msg=f"checkout of {g.name} is not clean")
+        except RuntimeError as e:
+            return _failed(fix, msg=f"gate worktree failed: {e}")
         # existing-suite size at base (before the locked test is copied in)
         rc = _run(sb, image, gb, f"{_PYTEST} --collect-only", timeout)
         m = re.search(r"(\d+) tests? collected", rc["full"])
-        base_n = int(m.group(1)) if m else 0
+        base_n = int(m.group(1)) if m and rc["exit_code"] == 0 else 0
         # gate 1: locked test is exactly one clean failure at base, one clean pass at the Fix
         lp = sb.locked_path
         (gb / lp).parent.mkdir(parents=True, exist_ok=True)
         (gb / lp).write_bytes(_at(sb, fix, lp))
-        r0 = _run(sb, image, gb, _with_xml(shlex.quote(lp)), timeout)
-        r1 = _run(sb, image, gf, _with_xml(shlex.quote(lp)), timeout)
-        c0, c1 = _pytest(r0), _pytest(r1)
+        r0 = _run(sb, image, gb, _with_xml(shlex.quote(lp), nonce), timeout)
+        r1 = _run(sb, image, gf, _with_xml(shlex.quote(lp), nonce), timeout)
+        c0, c1 = _pytest(r0, nonce), _pytest(r1, nonce)
         ok1 = r0["exit_code"] == 1 and _clean(c0, passed=0, failed=1) and r1["exit_code"] == 0 and _clean(c1, passed=1) and c1.get("passed") == 1
         g1 = _gate(r1, ok1)
         g1["output"] = f"[base exit={r0['exit_code']} {c0}]\n{r0['output']}\n[fix exit={r1['exit_code']} {c1}]\n{r1['output']}"[-OUT_MAX:]
         g1["timed_out"] = r0["timed_out"] or r1["timed_out"]
-        # gate 2: whole existing suite at the Fix; no summary / odd summary = fail
-        r2 = _run(sb, image, gf, _with_xml(""), timeout)
-        c2 = _pytest(r2)
-        r2["output"] = f"{c2}\n{r2['output']}"[-OUT_MAX:]
-        ok2 = r2["exit_code"] == 0 and _clean(c2, passed=max(base_n, 1))
+        # gate 2: whole suite at the Fix (existing + the locked test); no/odd summary, or no base tests = fail
+        r2 = _run(sb, image, gf, _with_xml("", nonce), timeout)
+        c2 = _pytest(r2, nonce)
+        r2["output"] = f"base_n={base_n} {c2}\n{r2['output']}"[-OUT_MAX:]
+        ok2 = base_n > 0 and r2["exit_code"] == 0 and _clean(c2, passed=base_n + 1)
         # gate 3: build (deps installed in image), compile, import
         cmd = "python -m compileall -q ."
         if import_module:
