@@ -1,0 +1,68 @@
+{
+  "v": 3,
+  "attachments": {},
+  "boards": {
+    "CheckpointApproval.dc.html": {
+      "expand": "fill",
+      "h": 1300,
+      "is_interactive": true,
+      "title": "S4 · Checkpoint 2 — review the Fix",
+      "w": 1440,
+      "x": 1520,
+      "y": 1679
+    },
+    "CheckpointPriority.dc.html": {
+      "expand": "fill",
+      "h": 1000,
+      "is_interactive": true,
+      "title": "S3 · Checkpoint 1 — verify Priority",
+      "w": 1440,
+      "x": 0,
+      "y": 1620
+    },
+    "Incident.dc.html": {
+      "expand": "fill",
+      "h": 1500,
+      "is_interactive": true,
+      "title": "S2 · Incident page",
+      "w": 1440,
+      "x": 1520,
+      "y": 0
+    },
+    "Main.dc.html": {
+      "expand": "fill",
+      "h": 980,
+      "is_interactive": true,
+      "title": "S1 · Incident list",
+      "w": 1440,
+      "x": 0,
+      "y": 0
+    }
+  },
+  "createdOnFiles": {
+    "at": "2026-12-06T12:37:44Z",
+    "v": 1
+  },
+  "designSystems": [],
+  "launch": {
+    "view": "canvas"
+  },
+  "notes": {
+    "flow": {
+      "kind": "title1",
+      "maxW": 2960,
+      "text": "Engineer dashboard — MVP (SPEC FR-20 to FR-27)",
+      "w": 240,
+      "x": 0,
+      "y": -300
+    }
+  },
+  "order": [
+    "Main.dc.html",
+    "Incident.dc.html",
+    "CheckpointPriority.dc.html",
+    "CheckpointApproval.dc.html"
+  ],
+  "pages": [],
+  "title": "AI SRE MVP — Engineer dashboard"
+}

@@ -1,0 +1,161 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Incident list</title>
+<script src="./support.js"></script>
+</head>
+<body>
+<x-dc>
+<helmet>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&amp;family=JetBrains+Mono:wght@400;500&amp;display=swap">
+<style>
+body{margin:0;background:#161618}
+a{color:#7DB8FF}a:hover{color:#B3D6FF}
+.t{display:inline-flex;align-items:center;gap:5px;padding:2px 7px;border-radius:5px;font-size:12px;font-weight:500;white-space:nowrap}
+.t-blue{background:#16304F;color:#8EC5FF}.t-amber{background:#3D2F12;color:#F5C451}.t-red{background:#3F1D1D;color:#FF8A8A}
+.t-green{background:#1D3B2A;color:#6EE7A0}.t-grey{background:#2A2A2E;color:#B5B5BD}.t-violet{background:#2E2347;color:#C4B1FF}
+.row:hover{background:#232327}
+.f-off{background:transparent;color:#A1A1AA}
+.btn{min-height:36px;padding:0 12px;border-radius:8px;border:1px solid #34343A;background:#26262A;color:#EDEDEF;font:500 13px Inter,sans-serif;cursor:pointer;text-decoration:none;display:inline-flex;align-items:center}
+.btn-w{background:#F4F4F5;color:#111113;border-color:#F4F4F5}
+.kbd{margin-left:8px;padding:1px 5px;border-radius:4px;background:#D4D4D8;color:#3F3F46;font-size:11px}
+</style>
+</helmet>
+<div style="min-height:980px;display:flex;flex-wrap:wrap;font-family:Inter,system-ui,sans-serif;color:#EDEDEF;background:#161618">
+  <nav style="flex:1 1 220px;max-width:236px;box-sizing:border-box;padding:22px 14px;border-right:1px solid #26262A;display:flex;flex-direction:column;gap:4px">
+    <div style="display:flex;align-items:center;gap:9px;padding:0 8px 18px">
+      <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="#7DB8FF" stroke-width="2" aria-hidden="true"><path d="M3 12h4l3-8 4 16 3-8h4"></path></svg>
+      <span style="font-weight:600;font-size:14px">AI SRE</span>
+    </div>
+    <a href="Main.dc.html" style="padding:9px 10px;border-radius:8px;background:#232327;color:#EDEDEF;text-decoration:none;font-size:13px;font-weight:500">Incidents</a>
+    <span style="padding:14px 10px 2px;font-size:12px;color:#8B8B93">Organization</span>
+    <span style="padding:0 10px;font-size:13px">builder-test</span>
+    <span style="padding:12px 10px 2px;font-size:12px;color:#8B8B93">Service</span>
+    <span style="padding:0 10px;font-size:13px">flask-test-app · Render</span>
+  </nav>
+  <main style="flex:999 1 560px;min-width:0;box-sizing:border-box;padding:26px 30px;display:flex;flex-direction:column;gap:18px">
+    <header style="display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:12px">
+      <div>
+        <h1 style="margin:0;font-size:22px;font-weight:600">Incidents</h1>
+        <p style="margin:4px 0 0;font-size:13px;color:#A1A1AA">2 of 2 active slots in use · 1 queued</p>
+      </div>
+      <button onClick="{{openRaise}}" class="btn btn-w" style="min-height:44px;padding:0 16px;font-weight:600">Raise incident<span class="kbd">N</span></button>
+    </header>
+    <div style="display:flex;flex-wrap:wrap;gap:18px;align-items:flex-start">
+      <section style="flex:999 1 640px;min-width:0;border:1px solid #2E2E33;border-radius:12px;background:#1E1E21">
+        <div style="display:flex;flex-wrap:wrap;gap:4px;padding:10px;border-bottom:1px solid #2E2E33" role="group" aria-label="Filter by state">
+          <sc-for list="{{filters}}" as="f" hint-placeholder-count="4">
+            <button onClick="{{f.pick}}" class="{{f.cls}}" style="min-height:34px;padding:0 12px;border-radius:7px;border:0;font:500 13px Inter,sans-serif;cursor:pointer">{{f.label}} <span style="color:#8B8B93">{{f.count}}</span></button>
+          </sc-for>
+        </div>
+        <div style="overflow-x: auto; height: 788px">
+          <table style="width:100%;border-collapse:collapse;font-size:13px;min-width:860px">
+            <thead>
+              <tr style="text-align:left;color:#8B8B93">
+                <th style="padding:11px 16px;font-weight:500">Incident</th><th style="padding:11px 8px;font-weight:500">Symptom</th><th style="padding:11px 8px;font-weight:500">State</th><th style="padding:11px 8px;font-weight:500">Priority</th><th style="padding:11px 8px;font-weight:500">Current stage</th><th style="padding:11px 8px;font-weight:500">Raised</th><th style="padding:11px 16px 11px 8px;font-weight:500">Waiting on</th>
+              </tr>
+            </thead>
+            <tbody>
+              <sc-for list="{{rows}}" as="r" hint-placeholder-count="6">
+                <tr class="row" style="border-top:1px solid #29292D">
+                  <td style="padding:13px 16px;white-space:nowrap"><a href="Incident.dc.html" style="font-family:'JetBrains Mono',monospace;font-size:12px;text-decoration:none">{{r.id}}</a>
+                    <sc-if value="{{r.live}}" hint-placeholder-val="{{false}}"><span class="t t-blue" style="margin-left:8px"><svg width="7" height="7" aria-hidden="true"><circle cx="3.5" cy="3.5" r="3.5" fill="#4DA3FF"></circle></svg>Live</span></sc-if>
+                  </td>
+                  <td style="padding:13px 8px">{{r.symptom}}</td>
+                  <td style="padding:13px 8px"><span class="{{r.stateCls}}">{{r.state}}</span></td>
+                  <td style="padding:13px 8px;white-space:nowrap"><span class="t t-grey">{{r.priority}}</span></td>
+                  <td style="padding:13px 8px;color:#B5B5BD">{{r.stage}}</td>
+                  <td style="padding:13px 8px;color:#8B8B93;white-space:nowrap">{{r.raised}}</td>
+                  <td style="padding:13px 16px 13px 8px;color:#B5B5BD">{{r.waiting}}</td>
+                </tr>
+              </sc-for>
+            </tbody>
+          </table>
+        </div>
+      </section>
+      <aside style="flex:1 1 300px;min-width:0;display:flex;flex-direction:column;gap:16px" aria-label="Needs you and notifications">
+        <section style="border:1px solid #2E2E33;border-radius:12px;background:#1E1E21">
+          <h2 style="margin:0;padding:12px 14px;font-size:13px;font-weight:600;display:flex;align-items:center;gap:8px;border-bottom:1px solid #2E2E33"><svg width="15" height="15" viewBox="0 0 24 24" fill="#F5C451" aria-hidden="true"><path d="M12 2 1 21h22L12 2zm1 15h-2v-2h2v2zm0-4h-2V9h2v4z"></path></svg>2 need your input</h2>
+          <div style="padding:12px 14px;border-bottom:1px solid #2E2E33">
+            <p style="margin:0;font-size:13px;font-weight:600">Approve the Fix for INC-0007?</p>
+            <p style="margin:3px 0 10px;font-size:12px;color:#A1A1AA">checkout returns errors · 3 of 3 gates passed · commit 9f3c2a1</p>
+            <div style="display:flex;gap:6px"><a href="CheckpointApproval.dc.html" class="btn btn-w">Review Fix</a><a href="Incident.dc.html" class="btn">Open incident</a></div>
+          </div>
+          <div style="padding:12px 14px">
+            <p style="margin:0;font-size:13px;font-weight:600">Verify the Priority for INC-0005?</p>
+            <p style="margin:3px 0 10px;font-size:12px;color:#A1A1AA">some users cannot log in · proposed P2</p>
+            <div style="display:flex;gap:6px"><a href="CheckpointPriority.dc.html" class="btn btn-w">Verify</a><a href="Incident.dc.html" class="btn">Open incident</a></div>
+          </div>
+        </section>
+        <sc-if value="{{hasNote}}" hint-placeholder-val="{{true}}">
+          <div style="position:relative;padding-bottom:14px">
+            <div aria-hidden="true" style="position:absolute;left:16px;right:16px;bottom:0;height:30px;border-radius:12px;background:#1A1A1D;border:1px solid #29292D"></div>
+            <div aria-hidden="true" style="position:absolute;left:8px;right:8px;bottom:7px;height:30px;border-radius:12px;background:#1C1C1F;border:1px solid #2B2B30"></div>
+            <div style="position:relative;padding:14px 16px;border-radius:12px;background:#1E1E21;border:1px solid #2E2E33;display:flex;flex-direction:column;gap:6px">
+              <div style="display:flex;justify-content:space-between;align-items:center"><span class="{{note.cls}}">{{note.kind}}</span><button onClick="{{dismiss}}" aria-label="Dismiss" style="width:32px;height:32px;border:0;background:transparent;color:#A1A1AA;cursor:pointer;font-size:18px">×</button></div>
+              <p style="margin:0;font-size:14px;font-weight:600">{{note.title}}</p>
+              <p style="margin:0;font-size:13px;color:#A1A1AA">{{note.text}}</p>
+              <div style="display:flex;justify-content:space-between;align-items:center;margin-top:4px"><a href="Incident.dc.html" class="btn">Open</a><span style="font-size:12px;color:#8B8B93">{{note.time}} · {{noteLeft}} more</span></div>
+            </div>
+          </div>
+        </sc-if>
+      </aside>
+    </div>
+  </main>
+  <sc-if value="{{showRaise}}" hint-placeholder-val="{{false}}">
+    <div style="position:fixed;inset:0;background:rgba(8,8,10,0.72);display:flex;align-items:center;justify-content:center;padding:16px">
+      <form role="dialog" aria-modal="true" aria-label="Raise incident" style="width:100%;max-width:500px;box-sizing:border-box;padding:20px;border-radius:14px;background:#1E1E21;border:1px solid #34343A;display:flex;flex-direction:column;gap:14px;font-family:Inter,sans-serif">
+        <h2 style="margin:0;font-size:16px;font-weight:600">Raise incident</h2>
+        <label style="display:flex;flex-direction:column;gap:6px;font-size:13px;color:#A1A1AA">Symptom — what you see, in your words
+          <textarea rows="3" placeholder="e.g. checkout returns errors" style="padding:10px;border-radius:8px;border:1px solid #34343A;background:#161618;color:#EDEDEF;font:14px Inter,sans-serif;resize:vertical"></textarea>
+        </label>
+        <div style="display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:12px;font-size:13px">
+          <label style="display:flex;flex-direction:column;gap:6px;color:#A1A1AA">Detection time<input value="2026-12-06 18:07" style="min-height:40px;padding:0 10px;border-radius:8px;border:1px solid #34343A;background:#161618;color:#EDEDEF;font:14px Inter,sans-serif"></label>
+          <label style="display:flex;flex-direction:column;gap:6px;color:#A1A1AA">Affected service (optional)<select style="min-height:40px;padding:0 8px;border-radius:8px;border:1px solid #34343A;background:#161618;color:#EDEDEF;font:14px Inter,sans-serif"><option>flask-test-app</option><option>Not sure</option></select></label>
+        </div>
+        <p style="margin:0;font-size:12px;color:#8B8B93">Filled in for you: Organization builder-test · Environment production · Source manual, dashboard</p>
+        <div style="display:flex;justify-content:flex-end;gap:8px">
+          <button type="button" onClick="{{closeRaise}}" class="btn" style="min-height:44px;border:0;background:transparent">Cancel<span class="kbd" style="background:#2A2A2E;color:#A1A1AA">Esc</span></button>
+          <button type="button" onClick="{{closeRaise}}" class="btn btn-w" style="min-height:44px;font-weight:600">Raise<span class="kbd">Ctrl ↵</span></button>
+        </div>
+      </form>
+    </div>
+  </sc-if>
+</div>
+</x-dc>
+<script type="text/x-dc" data-dc-script data-props='{"$preview":{"width":1440,"height":980}}'>
+class Component extends DCLogic {
+  constructor(p){ super(p); this.state = { filter: 'All', showRaise: false, note: 0 }; }
+  renderVals() {
+    const all = [
+      { id:'INC-0008', symptom:'payment page shows an error', state:'Queued', stateCls:'t t-grey', priority:'P1 proposed', stage:'Waiting for a free slot', raised:'18:01', waiting:'Capacity · 2 of 2 active', live:false, group:'Active' },
+      { id:'INC-0007', symptom:'checkout returns errors', state:'Awaiting approval', stateCls:'t t-amber', priority:'P1', stage:'Checkpoint 2', raised:'17:22', waiting:'You', live:false, group:'Needs you' },
+      { id:'INC-0006', symptom:'orders page very slow', state:'Fixing', stateCls:'t t-blue', priority:'P2', stage:'Hypothesis tests 2 · attempt 2 of 3', raised:'17:40', waiting:'Sandbox', live:true, group:'Active' },
+      { id:'INC-0005', symptom:'some users cannot log in', state:'Awaiting priority', stateCls:'t t-amber', priority:'P2 proposed', stage:'Checkpoint 1', raised:'17:51', waiting:'You', live:false, group:'Needs you' },
+      { id:'INC-0004', symptom:'health check fails', state:'Investigating', stateCls:'t t-blue', priority:'—', stage:'Gathering evidence', raised:'17:58', waiting:'Render logs', live:true, group:'Active' },
+      { id:'INC-0003', symptom:'errors on /cart', state:'Inconclusive', stateCls:'t t-red', priority:'P3', stage:'Escalated · 2 sources missing', raised:'15:10', waiting:'You', live:false, group:'Needs you' },
+      { id:'INC-0002', symptom:'search returns nothing', state:'Fix approved', stateCls:'t t-violet', priority:'P3', stage:'Merge, deploy, then mark recovered', raised:'12:31', waiting:'You', live:false, group:'Done' },
+      { id:'INC-0001', symptom:'checkout returns errors', state:'Recovered', stateCls:'t t-green', priority:'P1', stage:'Marked recovered by you', raised:'Yesterday', waiting:'—', live:false, group:'Done' }
+    ];
+    const names = ['All','Needs you','Active','Done'];
+    const filters = names.map((n) => ({ label:n, count: n === 'All' ? all.length : all.filter((r) => r.group === n).length, cls: n === this.state.filter ? 't-grey' : 'f-off', pick: () => this.setState({ filter:n }) }));
+    const rows = this.state.filter === 'All' ? all : all.filter((r) => r.group === this.state.filter);
+    const notes = [
+      { kind:'Inconclusive', cls:'t t-red', title:'INC-0003 needs you', text:'No cause established: logs for /cart are missing and traces are not set up. Missing evidence is listed.', time:'15:34' },
+      { kind:'Token warning', cls:'t t-amber', title:'INC-0006 at 80% of its token cap', text:'The incident will pause and ask you at the cap.', time:'17:55' },
+      { kind:'Queued', cls:'t t-grey', title:'INC-0008 is waiting for a slot', text:'2 of 2 incidents are active. It starts when one reaches a checkpoint.', time:'18:01' }
+    ];
+    const i = this.state.note;
+    return {
+      filters, rows, showRaise: this.state.showRaise,
+      openRaise: () => this.setState({ showRaise:true }),
+      closeRaise: () => this.setState({ showRaise:false }),
+      hasNote: i < notes.length, note: notes[Math.min(i, notes.length - 1)], noteLeft: Math.max(notes.length - i - 1, 0),
+      dismiss: () => this.setState({ note: i + 1 })
+    };
+  }
+}
+</script>
+</body>
+</html>

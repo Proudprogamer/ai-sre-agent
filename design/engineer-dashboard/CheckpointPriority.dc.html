@@ -1,0 +1,88 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Checkpoint 1 — verify Priority</title>
+<script src="./support.js"></script>
+</head>
+<body>
+<x-dc>
+<helmet>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&amp;family=JetBrains+Mono:wght@400;500&amp;display=swap">
+<style>
+body{margin:0;background:#161618}
+a{color:#7DB8FF}a:hover{color:#B3D6FF}
+.t{display:inline-flex;align-items:center;gap:5px;padding:2px 7px;border-radius:5px;font-size:12px;font-weight:500;white-space:nowrap}
+.t-amber{background:#3D2F12;color:#F5C451}.t-grey{background:#2A2A2E;color:#B5B5BD}
+.opt{min-height:44px;padding:8px 10px;border-radius:8px;border:0;display:flex;align-items:center;gap:12px;font:500 14px Inter,sans-serif;cursor:pointer;text-align:left;width:100%}
+.on{background:#2A2A2E;color:#EDEDEF}.off{background:transparent;color:#D4D4D8}
+.num{width:22px;height:22px;border-radius:6px;background:#2E2E33;color:#B5B5BD;font-size:12px;display:inline-flex;align-items:center;justify-content:center}
+.btn{min-height:44px;padding:0 14px;border-radius:8px;border:1px solid #34343A;background:#26262A;color:#EDEDEF;font:600 13px Inter,sans-serif;cursor:pointer;text-decoration:none;display:inline-flex;align-items:center}
+.btn-w{background:#F4F4F5;color:#111113;border-color:#F4F4F5}
+.kbd{margin-left:8px;padding:1px 5px;border-radius:4px;background:#D4D4D8;color:#3F3F46;font-size:11px;font-weight:500}
+</style>
+</helmet>
+<div style="min-height:1000px;box-sizing:border-box;padding:22px 30px 40px;font-family:Inter,system-ui,sans-serif;color:#EDEDEF;background:#161618;display:flex;flex-direction:column;gap:18px;align-items:center">
+  <a href="Main.dc.html" style="align-self:flex-start;font-size:13px;text-decoration:none">← Incidents</a>
+  <div style="width:100%;max-width:640px;display:flex;flex-direction:column;gap:12px">
+    <p style="margin:0;display:flex;align-items:center;gap:8px;font-size:13px;color:#A1A1AA"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="#7DB8FF" stroke-width="2" aria-hidden="true"><path d="M3 12h4l3-8 4 16 3-8h4"/></svg>INC-0005 · investigation paused at checkpoint 1; its clock is stopped</p>
+    <section style="border:1px solid #2E2E33;border-radius:14px;background:#1E1E21;padding:16px 18px;display:flex;flex-direction:column;gap:12px" aria-label="Verify the Priority">
+      <div style="display:flex;justify-content:space-between;align-items:center"><div style="display:flex;gap:8px;align-items:center"><span class="t t-amber">Needs you</span><span style="font-size:13px;color:#A1A1AA">Checkpoint 1</span></div><span style="font-size:13px;color:#A1A1AA">No Fix work starts until you decide</span></div>
+      <h1 style="margin:0;font-size:17px;font-weight:600">Is P2 right for "some users cannot log in"?</h1>
+      <p style="margin:0;font-size:13px;line-height:1.55;color:#D4D4D8">Login fails for sessions created before the 17:44 deploy; new sessions work. Login is a critical path, but most users are not affected, so the model proposes P2 rather than P1.</p>
+      <div style="display:grid;grid-template-columns:130px minmax(0,1fr);gap:8px 14px;font-size:13px">
+        <sc-for list="{{inputs}}" as="i" hint-placeholder-count="5">
+          <span style="color:#A1A1AA">{{i.name}}</span><span>{{i.value}} · <a href="Incident.dc.html">{{i.ev}}</a></span>
+        </sc-for>
+      </div>
+      <div role="radiogroup" aria-label="Your decision" style="display:flex;flex-direction:column;gap:2px;border-top:1px solid #2E2E33;padding-top:10px">
+        <sc-for list="{{choices}}" as="c" hint-placeholder-count="4">
+          <button role="radio" onClick="{{c.pick}}" class="{{c.cls}}"><span class="num">{{c.n}}</span><span style="display:flex;flex-direction:column;gap:1px"><span>{{c.label}}</span><span style="font-size:12px;font-weight:400;color:#8B8B93">{{c.hint}}</span></span></button>
+        </sc-for>
+      </div>
+      <sc-if value="{{isChange}}" hint-placeholder-val="{{false}}">
+        <div role="group" aria-label="Choose level" style="display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:6px;padding-left:44px">
+          <sc-for list="{{levels}}" as="l" hint-placeholder-count="4">
+            <button onClick="{{l.pick}}" class="{{l.cls}}" style="min-height:40px;border-radius:8px;border:1px solid #34343A;font:600 13px Inter,sans-serif;cursor:pointer">{{l.label}}</button>
+          </sc-for>
+        </div>
+      </sc-if>
+      <label style="display:flex;align-items:center;gap:12px;padding:0 10px;min-height:44px;border-radius:8px;font-size:14px;color:#8B8B93"><span class="num">5</span><input placeholder="Something else… (a note for the record)" style="flex:1;min-height:40px;border:0;background:transparent;color:#EDEDEF;font:14px Inter,sans-serif"></label>
+    </section>
+    <div style="display:flex;justify-content:flex-end;align-items:center;gap:10px">
+      <span style="font-size:12px;color:#8B8B93;margin-right:auto">Recorded in the timeline with your name and time</span>
+      <a href="Main.dc.html" class="btn" style="border:0;background:transparent">Later</a>
+      <a href="Incident.dc.html" class="btn btn-w">Confirm: {{confirmLabel}}<span class="kbd">Ctrl ↵</span></a>
+    </div>
+  </div>
+</div>
+</x-dc>
+<script type="text/x-dc" data-dc-script data-props='{"$preview":{"width":1440,"height":1000}}'>
+class Component extends DCLogic {
+  constructor(p){ super(p); this.state = { choice: 'accept', level: 'P2' }; }
+  renderVals() {
+    const s = this.state;
+    const defs = [
+      { id:'accept', label:'Accept P2', hint:'Start reproducing and fixing' },
+      { id:'change', label:'Change the level', hint:'Pick P1, P2, P3 or P4' },
+      { id:'noise', label:'Mark as noise', hint:'Not a real incident; stops here' },
+      { id:'notfix', label:'Not fixable', hint:'For example an external service is down; stops here' }
+    ];
+    const choices = defs.map((d, i) => ({ ...d, n: i + 1, cls: 'opt ' + (d.id === s.choice ? 'on' : 'off'), pick: () => this.setState({ choice:d.id }) }));
+    const levels = ['P1','P2','P3','P4'].map((l) => ({ label:l, cls: l === s.level ? 'on' : 'off', pick: () => this.setState({ level:l }) }));
+    const labels = { accept:'accept P2', change:'set ' + s.level, noise:'noise', notfix:'not fixable' };
+    return {
+      choices, levels, isChange: s.choice === 'change', confirmLabel: labels[s.choice],
+      inputs: [
+        { name:'Kind', value:'Partial outage: some POST /login requests fail', ev:'Render logs' },
+        { name:'Error rate', value:'31% of POST /login since 17:44; 0% before', ev:'Render logs' },
+        { name:'Endpoints', value:'POST /login only', ev:'Render logs' },
+        { name:'Critical path', value:'Yes: login', ev:'route map in repo' },
+        { name:'Trend', value:'Steady, not rising', ev:'Render logs' }
+      ]
+    };
+  }
+}
+</script>
+</body>
+</html>

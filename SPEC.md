@@ -134,7 +134,7 @@ The platform never merges or deploys. The MVP's aim is to show that this path wo
 ## Constraints
 
 - One codebase runs as two processes, a Python API and a Python worker. PostgreSQL is both the store and the job queue: incidents, jobs, checkpoints and timeline (decisions 1–2).
-- The **Engineer dashboard** is a React 19 app (Vite, Tailwind) built from affectUI components, and it calls the Python API (decisions 3–4). The command line and HTTP API exist alongside it.
+- The **Engineer dashboard** is a React 19 + TypeScript app (Vite) built from the affectUI component files in `affectui-components/`, and it calls the Python API (decisions 3–4). No Tailwind, `cn()` or shadcn CLI is needed: the components carry their own styles. The command line and HTTP API exist alongside it.
 - The AI SRE runs locally: API, worker, PostgreSQL in Docker, the dashboard, and the Docker **Sandboxes**.
 - The target is a Flask test application on Render's free tier, with its code in a GitHub repository. The builder deploys and breaks it by hand; its failures count as **Real incidents** (decision 5; A2 2.2, P20). Render is the MVP's only cloud provider.
 - Free-tier facts: the app sleeps after 15 minutes idle and takes about a minute to wake. Logs are kept for 7 days on the Hobby plan.
@@ -160,7 +160,7 @@ This section records the MVP architecture agreed in the design (`04-tdd-ai-sre-m
 
 | Component | Responsibility | Technology |
 | --- | --- | --- |
-| **Engineer dashboard** | The engineer's only interface: raise **Incidents**, watch progress, decide checkpoints, mark recovered | React 19, Vite, Tailwind, affectUI components (shadcn CLI) |
+| **Engineer dashboard** | The engineer's only interface: raise **Incidents**, watch progress, decide checkpoints, mark recovered | React 19, TypeScript, Vite; affectUI component files copied from `affectui-components/` |
 | API process | Validate and record **Incidents**; queue jobs; serve dashboard reads; accept checkpoint decisions, cancel and mark recovered | Python |
 | Worker process | Claim jobs and run the FR-01 stages, saving a checkpoint after each; heartbeat | Python (same codebase as the API) |
 | PostgreSQL | Store and job queue: **Incidents**, jobs, checkpoints, evidence, hypotheses, attempts, decisions, model calls, append-only timeline, notifications | PostgreSQL in Docker |
@@ -243,7 +243,7 @@ Everything in the AI SRE runs on the builder's machine: the API, the worker, Pos
 
 ## Engineer dashboard
 
-The dashboard lets the engineer see what is going on, which **Incidents** exist, the approvals, the commit each **Incident** relates to, and the hypotheses with their retry loop (FR-20 to FR-27). It is built in React from **affectUI** components (`affectui.com/components`), installed one file each with the shadcn CLI (`npx shadcn@latest add https://www.affectui.com/r/<name>.json`). affectUI requires React 19 and has free (MIT) and Pro tiers. The source of all components listed below, free and Pro alike, is supplied by an affectUI Pro license holder, who extracts each component file with their own agent (O6). Components are copied into the dashboard as single files. The dashboard is designed in Claude's design canvas first and coded only after the builder approves the design.
+The dashboard lets the engineer see what is going on, which **Incidents** exist, the approvals, the commit each **Incident** relates to, and the hypotheses with their retry loop (FR-20 to FR-27). It is built in React from **affectUI** components. Their source was supplied by an affectUI Pro license holder and is kept in `affectui-components/` (see below). The dashboard is designed in Claude's design canvas first and coded only after the builder approves the design (AC-23).
 
 ### Screens
 
@@ -251,7 +251,7 @@ The dashboard lets the engineer see what is going on, which **Incidents** exist,
 | --- | --- | --- |
 | S1 Incident list | All **Incidents**: ID, service, symptom, state, **Priority**, current stage, time raised, waiting on; live marker on running ones; filter by state; "Raise incident" form (FR-21) | Data Table, Badge, Running Now, Filter Menu, Dialog with Text Field / Select / Date Picker / Form Field, Empty State |
 | Notifications (on every screen) | Received, checkpoint waiting, **Paused**, escalated, inconclusive, token-cap warning (FR-20) | Notification Stack, Toaster, Decision Inbox (pending checkpoints) |
-| S2 Incident page, header | State, **Priority**, FR-01 stage tracker, tokens against cap, **Paused** reason, Cancel (FR-22) | Progress Tracker, Badge, Token Budget, Run Controls, Dialog (cancel warning) |
+| S2 Incident page, header | State, **Priority**, FR-01 stage tracker, tokens against cap, **Paused** reason, Cancel (FR-22) | Progress Tracker, Badge, Token Budget, Button, AlertDialog (cancel warning). Run Controls is not used (see the rules below) |
 | S2 Evidence view | Evidence items with source, query, time, link; missing sources; log excerpts | Data Table, Card, Code Block |
 | S2 Commit view | Render deploys with failing and last good marked; GitHub diff between them (FR-23) | Commit Trail, Code Block (diff) |
 | S2 Hypotheses view | Hypotheses with FR-06 fields, rank, deciding checks; why each was confirmed, refuted or escalated (FR-24) | Root Cause Tree, Card, Badge |
@@ -261,6 +261,61 @@ The dashboard lets the engineer see what is going on, which **Incidents** exist,
 | S2 Timeline view | FR-16 timeline in order; export; **Mark recovered** when allowed (FR-27) | Agent Trail, Button |
 
 Views inside S2 switch with a Segmented Control (affectUI has no dedicated Tabs component). Dark mode is affectUI's built-in theme.
+
+### affectUI components in the repo
+
+The extracted components live in `affectui-components/`, received 2026-12-06:
+
+```text
+affectui-components/
+  manifest.json        one entry per component: name, slug, tier, files, dependencies, lines
+  COMPONENTS.md        the extraction output: per component its tier, install path, imports, props and full source; requirements at the end
+  components/ui/       30 files, one per component, about 20,400 lines in total
+    agent-loop.tsx  agent-trail.tsx  approval-card.tsx  badge.tsx  button.tsx  card.tsx  code-block.tsx
+    commit-trail.tsx  data-table.tsx  date-picker.tsx  decision-card.tsx  decision-inbox.tsx  dialog.tsx
+    diff-timeline.tsx  empty-state.tsx  filter-menu.tsx  form-field.tsx  notification-stack.tsx
+    parallel-attempts.tsx  progress-tracker.tsx  root-cause-tree.tsx  run-controls.tsx  running-now.tsx
+    segmented-control.tsx  select.tsx  text-area.tsx  text-field.tsx  toaster.tsx  token-budget.tsx
+    tool-calls-network.tsx
+```
+
+All 30 listed components arrived, and none is missing.
+
+**Tiers.**
+- Pro (14): Agent Loop, Agent Trail, Approval Card, Commit Trail, Data Table, Decision Card, Diff Timeline, Parallel Attempts, Root Cause Tree, Run Controls, Running Now, Toaster, Token Budget, Tool Calls Network.
+- Free (16): the rest.
+
+**How they are built.** Every file shares the same structure:
+- It is a single `"use client"` React component.
+- Its only import is `react`. There are no npm dependencies, and no Tailwind, `cn()` or shared files.
+- It injects its own `<style>` tag, which React 19 hoists into `<head>` once. React 19 is therefore required.
+- It reads its theme from CSS variables named `--aui-*`, each with a built-in fallback. These include `--aui-primary`, `--aui-surface`, `--aui-ink`, `--aui-muted`, `--aui-border`, `--aui-success`, `--aui-danger`, `--aui-warning`, `--aui-info`, `--aui-radius`, `--aui-font` and `--aui-font-mono`.
+- Dark mode follows a `.dark` class or `data-theme="dark"` on any ancestor.
+- Each exports one main component plus its `…Props` type. Dialog also exports AlertDialog; Card exports CardHeader, CardContent and CardFooter; Toaster exports a `toast()` function.
+
+**How the dashboard uses them.**
+- Copy the files unchanged into the dashboard's `src/components/ui/`. Do not install them with the shadcn CLI.
+- Put `class="dark"` on `<html>`.
+- Set the `--aui-*` variables once, in one theme file, to the canvas design's palette.
+- If a component needs changing, wrap it in a thin component of our own and leave the original file as it came, so that a newer version can replace it.
+
+**Rules for components whose defaults clash with the spec:**
+
+| Component | Rule | Why |
+| --- | --- | --- |
+| Approval Card | Always pass `allowAlways={false}`. Never pass `expiresIn` or `onExpire`; never pass `onEdit`. Its deny action is reject (FR-18); request changes is our own button beside it | `allowAlways` defaults to true, and a countdown auto-denies. The checkpoints are permanent and never decide by themselves (FR-26, AC-20) |
+| Data Table | Always pass `editable={false}` | It is editable by default; **Incident records** are not edited from the dashboard |
+| Agent Trail | Do not pass `onApprove` or `onDecline`; the approval step links to S4 | Approvals happen only in S3 and S4 |
+| Running Now | Do not pass `onPause` or `onResume` | The MVP has no manual pause; Cancel is the only engineer action while it runs |
+| Run Controls | Not used in the MVP | It is a chat composer with steering, queueing and permission modes, which do not fit fixed checkpoints. Cancel uses Button and AlertDialog |
+| Parallel Attempts | Use `formatCost` to show gates passed and the attempt number in place of a price | The MVP counts tokens and gates, not money |
+| Token Budget | One bar per stage, coloured per stage; `limit` is the **Incident's** token cap | Matches NFR-06 |
+
+### Canvas design
+
+The design is the Claude design canvas "AI SRE MVP — Engineer dashboard", with four interactive screens (S1–S4). It includes the builder's own edits of 2026-12-06: the S1 table has a fixed height, and S4 is one column (the approval card full width, then the evidence, then the diff with the reproduction steps).
+
+A snapshot of the canvas files is kept in `design/engineer-dashboard/`, as `.dc.html` files and `canvas.json`. The canvas is the source of truth until the design is approved; after approval the snapshot is refreshed and dashboard coding starts (AC-23).
 
 ### Example: following one Incident through the dashboard
 
@@ -340,7 +395,7 @@ These were deliberately not designed, to avoid overengineering. Each is logged s
 - **A failure may not be reproducible in a Sandbox (P6).** That is an **Architecture break**: the platform escalates instead of producing an unproven **Fix**.
 - **Configuration regressions (Incident A).** Production environment values are not in git and the platform never sees them, so the cause may be hard to see and the real fix may lie outside the **Fix branch** (O4).
 - **Logs may be missing or past retention (P1, P2).** Incident C exercises this path.
-- **affectUI Pro source supplied by a Pro license holder.** Mitigation: confirm the license terms allow it. If a component cannot be supplied, use a free affectUI or plain shadcn/ui component instead. Start the dashboard on React 19.
+- **affectUI Pro source supplied by a Pro license holder.** The Pro files are now in `affectui-components/`. Mitigation: confirm the license terms allow it, and keep the repository private while it holds Pro source. Start the dashboard on React 19.
 - **affectUI defaults that clash with the checkpoints.** The Approval Card can auto-deny on a countdown and offer "always allow". Mitigation: both are turned off (FR-26, AC-20).
 - **Incident data goes to an external model provider.** This is an accepted risk (A2, D9), reduced by masking (NFR-08).
 
@@ -351,6 +406,6 @@ These were deliberately not designed, to avoid overengineering. Each is logged s
 - O3: Alerts from a monitoring system (A4 FR-03, NFR-01, NFR-04).
 - O4: How the AI SRE sees a configuration change, and what the **Fix** holds when the real fix is a production environment value. The proposed direction is to reproduce in the **Sandbox** by varying development config values until the production error signature matches. Decided while testing the MVP's **Incidents**.
 - O5: How the platform reaches a model in production. The Claude Agent SDK on the Pro plan is for the MVP only.
-- O6: Receiving the source of the 30 affectUI components in the Engineer dashboard table from a Pro license holder, through the extraction prompt. Settled before the dashboard coding tasks start.
+- O6: *(Resolved 2026-12-06: all 30 components received in `affectui-components/`.)* Still open: whether to commit the Pro source to the GitHub repository, which depends on the license terms.
 - U13: Values for the per-step timeouts and the **Sandbox** CPU, memory and time caps. Set at implementation.
 - U17: The token cap per **Incident** and per stage. Set by calibration on the demo **Incidents**.
