@@ -1,0 +1,10 @@
+/* S3 and S4; builds on incident.css (.inc-*) and the --aui-* theme. S4 is one column (design note, SPEC). */
+.ck { display: flex; flex-direction: column; gap: 16px; max-width: 760px; }
+.ck-opt { display: flex; align-items: center; gap: 12px; min-height: 44px; padding: 8px 10px; border-radius: 8px; border: 0; background: transparent; color: var(--aui-ink); font: 500 14px inherit; text-align: left; cursor: pointer; width: 100%; }
+.ck-opt[aria-checked="true"] { background: #2a2a2e; }
+.ck-opt:disabled { opacity: 0.45; cursor: not-allowed; }
+.ck-n { width: 22px; height: 22px; border-radius: 6px; background: #2e2e33; color: #b5b5bd; font-size: 12px; display: inline-flex; align-items: center; justify-content: center; flex: none; }
+.ck-kv { display: grid; grid-template-columns: 130px minmax(0, 1fr); gap: 8px 14px; font-size: 13px; overflow-wrap: anywhere; }
+.ck-kv > :nth-child(odd) { color: var(--aui-muted); }
+.ck-actions { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+.ck-fields { display: flex; flex-direction: column; gap: 10px; }
