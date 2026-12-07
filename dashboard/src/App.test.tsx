@@ -12,6 +12,7 @@ const note = (id: number, incident_id: number, kind = "received"): Notification 
 let incidents: Incident[];
 let notes: Notification[];
 let calls: { url: string; method: string; body?: any }[];
+let pending: unknown;
 let raiseReply: { status: number; body: unknown };
 
 const json = (status: number, body: unknown) => Promise.resolve(new Response(JSON.stringify(body), { status }));
@@ -19,6 +20,7 @@ const json = (status: number, body: unknown) => Promise.resolve(new Response(JSO
 beforeEach(() => {
   incidents = [];
   notes = [];
+  pending = undefined;
   calls = [];
   raiseReply = { status: 202, body: { id: 99, status: "accepted" } };
   location.hash = "";
@@ -32,6 +34,14 @@ beforeEach(() => {
     if (m && method === "POST") {
       notes = notes.filter((n) => n.id !== Number(m[1]));
       return json(200, { id: Number(m[1]), read: true });
+    }
+    const s = url.match(/^\/api\/incidents\/(\d+)(\/.*)?$/);
+    if (s && method === "GET") {
+      const id = Number(s[1]);
+      if (!s[2]) return json(200, { ...inc(id), symptom: `symptom ${id}` });
+      if (s[2] === "/timeline/export") return json(200, { entries: [] });
+      if (s[2] === "/checkpoint" && pending) return json(200, pending);
+      if (["/evidence", "/deploys", "/hypotheses", "/attempts", "/model-calls"].includes(s[2])) return json(200, []);
     }
     return json(404, { error: "not found" });
   });
@@ -152,5 +162,33 @@ describe("service column", () => {
     incidents = [inc(1, { service: "billing-api" })];
     render(<App pollMs={60000} />);
     await within(await screen.findByRole("table")).findByText("billing-api");
+  });
+});
+
+describe("routes", () => {
+  it("renders S2 for #/incidents/:id", async () => {
+    location.hash = "#/incidents/4";
+    render(<App pollMs={60000} />);
+    expect(await screen.findByRole("heading", { level: 1, name: "symptom 4" })).toBeTruthy();
+    expect(screen.queryByText(/built in a later task/)).toBeNull();
+  });
+
+  it("renders S3 for #/incidents/:id/priority", async () => {
+    pending = { checkpoint: 1, proposed_priority: "P2" };
+    incidents = [inc(4, { state: "AwaitingPriority" })];
+    location.hash = "#/incidents/4/priority";
+    render(<App pollMs={60000} />);
+    await screen.findByText(/INC-0004 is not waiting at checkpoint 1|Is P2 right for/);
+    expect(screen.queryByText(/built in a later task/)).toBeNull();
+    expect(calls.some((c) => c.url === "/api/incidents/4/checkpoint")).toBe(true);
+  });
+
+  it("renders S4 for #/incidents/:id/approval", async () => {
+    pending = { checkpoint: 2 };
+    location.hash = "#/incidents/4/approval";
+    render(<App pollMs={60000} />);
+    await screen.findByText(/INC-0004 is not waiting at checkpoint 2|Approve the Fix for/);
+    expect(screen.queryByText(/built in a later task/)).toBeNull();
+    expect(calls.some((c) => c.url === "/api/incidents/4/checkpoint")).toBe(true);
   });
 });

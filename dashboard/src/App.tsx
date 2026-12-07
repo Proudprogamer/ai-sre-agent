@@ -7,6 +7,9 @@ import { NotificationStack } from "./components/ui/notification-stack";
 import { SegmentedControl } from "./components/ui/segmented-control";
 import { GROUPS, groupOf, incId, priorityOf, raisedAt, stateLabel, stateTone, toNotice, type Group } from "./format";
 import { RaiseDialog } from "./RaiseDialog";
+import ApprovalCheckpoint from "./screens/checkpoints/ApprovalCheckpoint";
+import PriorityCheckpoint from "./screens/checkpoints/PriorityCheckpoint";
+import IncidentPage from "./screens/incident/IncidentPage";
 import { usePoll } from "./usePoll";
 
 const useHash = () => {
@@ -56,7 +59,7 @@ export function App({ pollMs }: { pollMs?: number }) {
   const counts = (g: Group) => (g === "All" ? incidents.length : incidents.filter((i) => groupOf(i.state) === g).length);
   const rows = filter === "All" ? incidents : incidents.filter((i) => groupOf(i.state) === filter);
 
-  const stub = route.match(/^\/incidents\/(\d+)(?:\/(priority|approval))?$/);
+  const screen = route.match(/^\/incidents\/(\d+)(?:\/(priority|approval))?$/);
   return (
     <div className="shell">
       <nav className="nav">
@@ -64,12 +67,10 @@ export function App({ pollMs }: { pollMs?: number }) {
         <a href="#/">Incidents</a>
       </nav>
       <main className="main">
-        {stub ? (
-          <div className="stub">
-            <h1>{incId(Number(stub[1]))}</h1>
-            <p className="dim">This screen is built in a later task.</p>
-            <a href="#/">Back to incidents</a>
-          </div>
+        {screen ? (
+          screen[2] === "priority" ? <PriorityCheckpoint id={Number(screen[1])} />
+          : screen[2] === "approval" ? <ApprovalCheckpoint id={Number(screen[1])} />
+          : <IncidentPage id={Number(screen[1])} />
         ) : (
           <>
             <header className="head">
