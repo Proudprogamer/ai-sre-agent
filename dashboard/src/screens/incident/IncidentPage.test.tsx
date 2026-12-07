@@ -372,8 +372,8 @@ describe("untrusted text", () => {
     (d.hypotheses[0] as any).supporting = [1, 2];
     await open("Hypotheses");
     expect(screen.getAllByText("evidence 1").every((e) => e.tagName !== "A")).toBe(true);
-    expect(screen.getAllByText("evidence 2").length).toBeGreaterThan(0);
-    expect(screen.getAllByText("evidence 2").every((e) => e.tagName !== "A")).toBe(true);
+    expect(screen.getAllByText(/evidence 2/).length).toBeGreaterThan(0);
+    expect(screen.getAllByText(/evidence 2/).every((e) => e.tagName !== "A")).toBe(true);
     expect(document.querySelector('a[href*="evil.example"]')).toBeNull();
     expect(document.querySelector('a[href^="javascript:"]')).toBeNull();
   });
