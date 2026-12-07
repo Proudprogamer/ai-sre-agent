@@ -1,0 +1,332 @@
+[
+  {
+    "name": "Data Table",
+    "slug": "data-table",
+    "tier": "Pro",
+    "files": [
+      "registry/data-table/data-table.tsx"
+    ],
+    "dependencies": [],
+    "registryDependencies": [],
+    "lines": 1351
+  },
+  {
+    "name": "Badge",
+    "slug": "badge",
+    "tier": "Free",
+    "files": [
+      "registry/badge/badge.tsx"
+    ],
+    "dependencies": [],
+    "registryDependencies": [],
+    "lines": 239
+  },
+  {
+    "name": "Running Now",
+    "slug": "running-now",
+    "tier": "Pro",
+    "files": [
+      "registry/running-now/running-now.tsx"
+    ],
+    "dependencies": [],
+    "registryDependencies": [],
+    "lines": 695
+  },
+  {
+    "name": "Filter Menu",
+    "slug": "filter-menu",
+    "tier": "Free",
+    "files": [
+      "registry/filter-menu/filter-menu.tsx"
+    ],
+    "dependencies": [],
+    "registryDependencies": [],
+    "lines": 524
+  },
+  {
+    "name": "Empty State",
+    "slug": "empty-state",
+    "tier": "Free",
+    "files": [
+      "registry/empty-state/empty-state.tsx"
+    ],
+    "dependencies": [],
+    "registryDependencies": [],
+    "lines": 188
+  },
+  {
+    "name": "Dialog",
+    "slug": "dialog",
+    "tier": "Free",
+    "files": [
+      "registry/dialog/dialog.tsx"
+    ],
+    "dependencies": [],
+    "registryDependencies": [],
+    "lines": 798
+  },
+  {
+    "name": "Text Field",
+    "slug": "text-field",
+    "tier": "Free",
+    "files": [
+      "registry/text-field/text-field.tsx"
+    ],
+    "dependencies": [],
+    "registryDependencies": [],
+    "lines": 521
+  },
+  {
+    "name": "Text Area",
+    "slug": "text-area",
+    "tier": "Free",
+    "files": [
+      "registry/text-area/text-area.tsx"
+    ],
+    "dependencies": [],
+    "registryDependencies": [],
+    "lines": 438
+  },
+  {
+    "name": "Select",
+    "slug": "select",
+    "tier": "Free",
+    "files": [
+      "registry/select/select.tsx"
+    ],
+    "dependencies": [],
+    "registryDependencies": [],
+    "lines": 560
+  },
+  {
+    "name": "Date Picker",
+    "slug": "date-picker",
+    "tier": "Free",
+    "files": [
+      "registry/date-picker/date-picker.tsx"
+    ],
+    "dependencies": [],
+    "registryDependencies": [],
+    "lines": 691
+  },
+  {
+    "name": "Form Field",
+    "slug": "form-field",
+    "tier": "Free",
+    "files": [
+      "registry/form-field/form-field.tsx"
+    ],
+    "dependencies": [],
+    "registryDependencies": [],
+    "lines": 208
+  },
+  {
+    "name": "Button",
+    "slug": "button",
+    "tier": "Free",
+    "files": [
+      "registry/button/button.tsx"
+    ],
+    "dependencies": [],
+    "registryDependencies": [],
+    "lines": 474
+  },
+  {
+    "name": "Notification Stack",
+    "slug": "notification-stack",
+    "tier": "Free",
+    "files": [
+      "registry/notification-stack/notification-stack.tsx"
+    ],
+    "dependencies": [],
+    "registryDependencies": [],
+    "lines": 411
+  },
+  {
+    "name": "Toaster",
+    "slug": "toaster",
+    "tier": "Pro",
+    "files": [
+      "registry/toaster/toaster.tsx"
+    ],
+    "dependencies": [],
+    "registryDependencies": [],
+    "lines": 902
+  },
+  {
+    "name": "Decision Inbox",
+    "slug": "decision-inbox",
+    "tier": "Free",
+    "files": [
+      "registry/decision-inbox/decision-inbox.tsx"
+    ],
+    "dependencies": [],
+    "registryDependencies": [],
+    "lines": 357
+  },
+  {
+    "name": "Progress Tracker",
+    "slug": "progress-tracker",
+    "tier": "Free",
+    "files": [
+      "registry/progress-tracker/progress-tracker.tsx"
+    ],
+    "dependencies": [],
+    "registryDependencies": [],
+    "lines": 421
+  },
+  {
+    "name": "Token Budget",
+    "slug": "token-budget",
+    "tier": "Pro",
+    "files": [
+      "registry/token-budget/token-budget.tsx"
+    ],
+    "dependencies": [],
+    "registryDependencies": [],
+    "lines": 408
+  },
+  {
+    "name": "Run Controls",
+    "slug": "run-controls",
+    "tier": "Pro",
+    "files": [
+      "registry/run-controls/run-controls.tsx"
+    ],
+    "dependencies": [],
+    "registryDependencies": [],
+    "lines": 713
+  },
+  {
+    "name": "Card",
+    "slug": "card",
+    "tier": "Free",
+    "files": [
+      "registry/card/card.tsx"
+    ],
+    "dependencies": [],
+    "registryDependencies": [],
+    "lines": 246
+  },
+  {
+    "name": "Code Block",
+    "slug": "code-block",
+    "tier": "Free",
+    "files": [
+      "registry/code-block/code-block.tsx"
+    ],
+    "dependencies": [],
+    "registryDependencies": [],
+    "lines": 510
+  },
+  {
+    "name": "Commit Trail",
+    "slug": "commit-trail",
+    "tier": "Pro",
+    "files": [
+      "registry/commit-trail/commit-trail.tsx"
+    ],
+    "dependencies": [],
+    "registryDependencies": [],
+    "lines": 1250
+  },
+  {
+    "name": "Root Cause Tree",
+    "slug": "root-cause-tree",
+    "tier": "Pro",
+    "files": [
+      "registry/root-cause-tree/root-cause-tree.tsx"
+    ],
+    "dependencies": [],
+    "registryDependencies": [],
+    "lines": 749
+  },
+  {
+    "name": "Parallel Attempts",
+    "slug": "parallel-attempts",
+    "tier": "Pro",
+    "files": [
+      "registry/parallel-attempts/parallel-attempts.tsx"
+    ],
+    "dependencies": [],
+    "registryDependencies": [],
+    "lines": 406
+  },
+  {
+    "name": "Agent Loop",
+    "slug": "agent-loop",
+    "tier": "Pro",
+    "files": [
+      "registry/agent-loop/agent-loop.tsx"
+    ],
+    "dependencies": [],
+    "registryDependencies": [],
+    "lines": 1258
+  },
+  {
+    "name": "Diff Timeline",
+    "slug": "diff-timeline",
+    "tier": "Pro",
+    "files": [
+      "registry/diff-timeline/diff-timeline.tsx"
+    ],
+    "dependencies": [],
+    "registryDependencies": [],
+    "lines": 820
+  },
+  {
+    "name": "Tool Calls Network",
+    "slug": "tool-calls-network",
+    "tier": "Pro",
+    "files": [
+      "registry/tool-calls-network/tool-calls-network.tsx"
+    ],
+    "dependencies": [],
+    "registryDependencies": [],
+    "lines": 1823
+  },
+  {
+    "name": "Decision Card",
+    "slug": "decision-card",
+    "tier": "Pro",
+    "files": [
+      "registry/decision-card/decision-card.tsx"
+    ],
+    "dependencies": [],
+    "registryDependencies": [],
+    "lines": 628
+  },
+  {
+    "name": "Segmented Control",
+    "slug": "segmented-control",
+    "tier": "Free",
+    "files": [
+      "registry/segmented-control/segmented-control.tsx"
+    ],
+    "dependencies": [],
+    "registryDependencies": [],
+    "lines": 599
+  },
+  {
+    "name": "Approval Card",
+    "slug": "approval-card",
+    "tier": "Pro",
+    "files": [
+      "registry/approval-card/approval-card.tsx"
+    ],
+    "dependencies": [],
+    "registryDependencies": [],
+    "lines": 1135
+  },
+  {
+    "name": "Agent Trail",
+    "slug": "agent-trail",
+    "tier": "Pro",
+    "files": [
+      "registry/agent-trail/agent-trail.tsx"
+    ],
+    "dependencies": [],
+    "registryDependencies": [],
+    "lines": 938
+  }
+]
