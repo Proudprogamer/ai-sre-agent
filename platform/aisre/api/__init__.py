@@ -8,6 +8,9 @@ from flask.json.provider import DefaultJSONProvider
 from psycopg.rows import dict_row
 
 from aisre.db import DEFAULT_URL
+from aisre.lifecycle import checkpoints as ck
+from aisre.model import TOKEN_CAP_DEFAULT
+from aisre.observability import measures, timeline_export
 
 ORG = os.environ.get("AISRE_ORG", "demo-org")
 SERVICE = os.environ.get("AISRE_SERVICE", "test-app")
@@ -89,7 +92,8 @@ class _Json(DefaultJSONProvider):
         return DefaultJSONProvider.default(o)
 
 
-def create_app(dsn=None):
+def create_app(dsn=None, render=None, release=None, tip=None):
+    """render / release / tip are test seams for the Render deploy list, fix.release and the Fix branch tip (T11)."""
     app = Flask(__name__)
     app.json = _Json(app)
     app.config["MAX_CONTENT_LENGTH"] = 64 * 1024
@@ -164,6 +168,57 @@ def create_app(dsn=None):
         for t in tests:
             t["attempts"] = q("SELECT * FROM attempt WHERE test_id=%s ORDER BY attempt_number", (t["id"],))
         return jsonify(tests)
+
+    ports = ck.Ports(lambda: psycopg.connect(dsn or os.environ.get("DATABASE_URL", DEFAULT_URL), autocommit=True),
+                     render, release, tip)
+
+    @app.errorhandler(ck.Refusal)
+    def refused(e):
+        return jsonify(e.body), e.status
+
+    def body():
+        b = request.get_json(silent=True)
+        if not isinstance(b, dict):
+            raise BadInput("body must be a JSON object", "body")
+        return b
+
+    def post(path, fn, *extra):
+        def view(iid):
+            b = body()
+            with db() as c:
+                return jsonify(fn(c, iid, b, *extra))
+        for p in path:
+            app.add_url_rule(f"/incidents/<int:iid>/{p}", f"post_{p}", view, methods=["POST"])
+
+    post(["checkpoint1"], ck.checkpoint1)
+    post(["checkpoint2"], ck.checkpoint2, ports)
+    post(["cancel"], ck.cancel, ports)
+    post(["recovered", "mark-recovered"], ck.recovered)  # the contract says /recovered; SPEC's API table says /mark-recovered
+
+    @app.get("/incidents/<int:iid>/checkpoint")
+    def get_checkpoint(iid):
+        with db() as c:
+            return jsonify(ck.pending(c, iid, ports))
+
+    @app.get("/incidents/<int:iid>/measures")
+    def get_measures(iid):
+        with db() as c:
+            m = measures(c, iid)
+        if not m:
+            return jsonify(error="not found"), 404
+        # ponytail: aisre.model reads AISRE_TOKEN_CAP inline (no accessor, and model/ is out of T11's scope); same rule repeated here.
+        m["token_cap"] = int(os.environ.get("AISRE_TOKEN_CAP", TOKEN_CAP_DEFAULT))
+        return jsonify(m)
+
+    @app.get("/incidents/<int:iid>/timeline/export")
+    def export_timeline(iid):
+        with db() as c:
+            t = timeline_export(c, iid)
+        if t is None:
+            return jsonify(error="not found"), 404
+        r = jsonify(t)
+        r.headers["Content-Disposition"] = f'attachment; filename="incident-{iid}-timeline.json"'
+        return r
 
     @app.get("/notifications")
     def notifications():
