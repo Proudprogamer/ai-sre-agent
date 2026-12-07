@@ -76,3 +76,13 @@ def test_no_sandbox_rows_before_checkpoint_1(db, table):
 def test_distinct_ids():
     with pytest.raises(AssertionError, match="distinct"):
         run_id({"A": 3, "B": 3, "C": None}, "B")
+
+
+def test_fr01_escalated(db):
+    base = FULL[:9]  # ... reproduce, write fix, test
+    check_fr01(db, run(db, FULL[:8]), escalated=True)  # ends after write fix: test and checkpoint 2 optional
+    check_fr01(db, run(db, base), escalated=True)
+    with pytest.raises(AssertionError, match="missing"):
+        check_fr01(db, run(db, FULL[:7]), escalated=True)  # write fix is required
+    with pytest.raises(AssertionError, match="missing"):
+        check_fr01(db, run(db, FULL[:8]))  # not escalated: test is required

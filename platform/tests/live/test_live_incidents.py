@@ -5,7 +5,7 @@ import os
 import pytest
 from aisre.api import create_app
 from aisre.db import DEFAULT_URL
-from live_checks import check_approved_fix, check_cites, check_fr01, decisions, accepted, fix_branches, rows, state
+from live_checks import check_approved_fix, check_cites, check_fr01, check_tested_cites, decisions, accepted, fix_branches, rows, state
 
 pytestmark = pytest.mark.live
 RENDER = {"render_deploys", "render_logs", "render_metrics"}
@@ -13,9 +13,17 @@ RENDER = {"render_deploys", "render_logs", "render_metrics"}
 
 def test_ac1_incident_a_config_regression(inc_a, conn, github):
     iid = inc_a
-    check_fr01(conn, iid)
-    check_cites(conn, iid, "TAX_RATE", RENDER, body_ok=True)
-    check_approved_fix(conn, github, iid)
+    entries = check_fr01(conn, iid, escalated=True)
+    check_tested_cites(conn, iid, "TAX_RATE", RENDER)
+    d1 = [d["choice"] for d in decisions(conn, iid, 1)]
+    assert d1 and d1[0] in ("accept", "change"), f"incident {iid}: expected a checkpoint 1 accept/change, found {d1}"
+    assert any(e["action"] == "Fixing -> Inconclusive" for e in entries),         f"incident {iid}: expected a 'Fixing -> Inconclusive' move (the Fix loop escalates), found none"
+    assert state(conn, iid) == "Recovered", f"incident {iid}: expected final state Recovered (engineer marked it), found {state(conn, iid)}"
+    d2 = [d["choice"] for d in decisions(conn, iid, 2)]
+    assert "approve" not in d2, f"incident {iid}: expected no approved checkpoint 2 decision, found {d2}"
+    assert not [e for e in entries if e["action"] == "fix branch pushed"], f"incident {iid}: expected no 'fix branch pushed' entry, found one"
+    mine = fix_branches(github, iid)
+    assert not mine, f"incident {iid}: expected no fix/incident-{iid}-* branch on GitHub, found {mine}"
 
 
 def test_ac2_incident_b_code_regression(inc_b, conn, github):

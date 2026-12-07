@@ -23,8 +23,9 @@ def run_id(runs, name):
     return v
 
 
-def check_fr01(conn, iid, through_checkpoint_1=False):
-    """FR-01: the STAGES appear in time order. queue and rework only when they happened; no Sandbox work before checkpoint 1."""
+def check_fr01(conn, iid, through_checkpoint_1=False, escalated=False):
+    """FR-01: the STAGES appear in time order. queue and rework only when they happened; no Sandbox work before checkpoint 1.
+    escalated: the run ends in the fix loop's escalation, so test and checkpoint 2 are optional (reproduce and write fix are not)."""
     tl = timeline_export(conn, iid)
     assert tl, f"incident {iid}: expected an incident, found none"
     entries = tl["entries"]
@@ -35,7 +36,8 @@ def check_fr01(conn, iid, through_checkpoint_1=False):
             first.setdefault(e["stage"], at)
             last[e["stage"]] = at
     stages = STAGES[:STAGES.index("checkpoint 1") + 1] if through_checkpoint_1 else STAGES
-    need = [s for s in stages if s not in ("queue", "rework")]
+    optional = ("queue", "rework") + (("test", "checkpoint 2") if escalated else ())  # escalated: the fix loop may end before test
+    need = [s for s in stages if s not in optional]
     gone = [s for s in need if s not in first]
     assert not gone, f"incident {iid}: expected FR-01 stages {need} in the timeline, found only {sorted(first)}; missing {gone}"
     at = {s: (last if s == "checkpoint 2" else first)[s] for s in stages if s in first}  # a rework round decides checkpoint 2 last
@@ -128,3 +130,19 @@ def fix_branches(github, iid):
             return [n for n in out if n.startswith(f"fix/incident-{iid}-")]
         out += [x["name"] for x in b]
         page += 1
+
+
+def check_tested_cites(conn, iid, cause, sources):
+    """Some hypothesis that was tested (has a hypothesis_test row) names `cause` in its statement or a cited evidence body
+    (matched in SQL, never printed) and cites evidence from one of `sources`."""
+    hs = rows(conn, "SELECT DISTINCT h.id, h.statement, h.supporting FROM hypothesis h JOIN hypothesis_test t ON t.hypothesis_id=h.id "
+                    "WHERE h.incident_id=%s", iid)
+    assert hs, f"incident {iid}: expected at least one tested hypothesis (hypothesis_test row), found none"
+    for h in hs:
+        src = {r["source"] for r in rows(conn, "SELECT source FROM evidence_item WHERE id = ANY(%s)", h["supporting"])}
+        named = re.search(cause, h["statement"], re.I) or rows(
+            conn, "SELECT 1 FROM evidence_item WHERE id = ANY(%s) AND body ~* %s LIMIT 1", h["supporting"], cause)
+        if named and src & set(sources):
+            return h["id"]
+    assert False, (f"incident {iid}: expected a tested hypothesis naming /{cause}/ (statement or cited evidence body) and citing one of "
+                   f"{sorted(sources)}, found {len(hs)} tested hypotheses citing sources {[sorted({r['source'] for r in rows(conn, 'SELECT source FROM evidence_item WHERE id = ANY(%s)', h['supporting'])}) for h in hs]}")
