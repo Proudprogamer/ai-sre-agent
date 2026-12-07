@@ -45,21 +45,21 @@ const post = (path: string, body: unknown) =>
 
 export async function loadIncident(id: number): Promise<IncidentData> {
   const p = `/incidents/${id}`;
-  // Only /checkpoint may be absent (404: no pending checkpoint, or T11 not deployed). Every other failure rejects so
+  // Only /checkpoint and /measures may be absent (404: no pending checkpoint, or T11 not deployed). Every other failure rejects so
   // usePoll keeps the last good data and shows the error.
-  const checkpoint = async (): Promise<Checkpoint> => {
-    const res = await fetch(`${BASE}${p}/checkpoint`);
+  const orNull = async <T,>(path: string): Promise<T | null> => {
+    const res = await fetch(BASE + p + path);
     if (res.status === 404) return null;
     const body = await res.json().catch(() => ({}));
     if (!res.ok) throw new ApiError(body.error ?? `request failed (${res.status})`, body.field);
-    return body as Checkpoint;
+    return body as T;
   };
   // The Timeline view is built from the export, so it always matches the download (decision rows included).
   const [incident, evidence, deploys, hypotheses, tests, calls, exported, measures, cp] = await Promise.all([
     call<IncidentData["incident"]>(p),
     call<Evidence[]>(p + "/evidence"), call<Evidence[]>(p + "/deploys"), call<Hypothesis[]>(p + "/hypotheses"),
     call<HypTest[]>(p + "/attempts"), call<ModelCall[]>(p + "/model-calls"), call<{ entries: TimelineEntry[] }>(p + "/timeline/export"),
-    call<Measures>(p + "/measures"), checkpoint(),
+    orNull<Measures>("/measures"), orNull<Checkpoint>("/checkpoint"),
   ]);
   return { incident, evidence, deploys, hypotheses, tests, calls, timeline: exported.entries ?? [], measures, checkpoint: cp };
 }

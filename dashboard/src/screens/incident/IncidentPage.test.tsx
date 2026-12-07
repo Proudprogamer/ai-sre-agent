@@ -326,6 +326,14 @@ describe("polling (AC-19)", () => {
     expect(calls.some((c) => c.url === "/api/incidents/7/timeline")).toBe(false);
   });
 
+  it("treats a 404 on /measures as no measures and still shows the page", async () => {
+    d.measures = null as never;
+    const f = globalThis.fetch;
+    vi.stubGlobal("fetch", (u: string, i?: RequestInit) => (u.endsWith("/measures") ? json(404, { error: "not found" }) : f(u, i)));
+    await open();
+    expect(within(screen.getByLabelText("Tokens")).getByText("used")).toBeTruthy();
+  });
+
   it("keeps the last good data and shows an error when one sub-request fails", async () => {
     await open("Hypotheses", 40);
     await screen.findByText(/Deploy removed the default/);
@@ -350,15 +358,14 @@ describe("polling (AC-19)", () => {
 
 describe("untrusted text", () => {
   it.each([
-    ["Evidence", `KeyError ${XSS}`],
-    ["Commit", `+${XSS}`],
+    ["Evidence"],
+    ["Commit"],
     ["Attempts", `+ first\n${XSS}`],
-    ["Timeline", `note ${XSS}`],
-  ])("shows <script> in the %s view as literal text and creates no script element", async (view, text) => {
+    ["Timeline"],
+  ])("shows <script> in the %s view as literal text and creates no script element", async (view) => {
     await open(view);
     const hits = screen.getAllByText((_, el) => !!el && el.children.length === 0 && (el.textContent ?? "").includes("<script>window.__pwned = 1</script>"));
     expect(hits.length).toBeGreaterThan(0);
-    expect(text).toContain("<script>");
     expect(document.querySelector("script")).toBeNull();
     expect(document.body.innerHTML).not.toContain("<script>");
     expect((window as any).__pwned).toBeUndefined();
@@ -367,8 +374,12 @@ describe("untrusted text", () => {
   it("never links a non-http(s) URL", async () => {
     d.evidence[0].link = "javascript:alert(1)";
     d.evidence[1].link = "https://evil.example/x";
+    (d.hypotheses[0] as any).supporting = [1, 2];
     await open("Hypotheses");
     expect(screen.getAllByText("evidence 1").every((e) => e.tagName !== "A")).toBe(true);
+    expect(screen.getAllByText("evidence 2").length).toBeGreaterThan(0);
+    expect(screen.getAllByText("evidence 2").every((e) => e.tagName !== "A")).toBe(true);
+    expect(document.querySelector('a[href*="evil.example"]')).toBeNull();
     expect(document.querySelector('a[href^="javascript:"]')).toBeNull();
   });
 });
