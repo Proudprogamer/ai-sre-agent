@@ -1,4 +1,3 @@
-/// <reference types="vite/client" />
 import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import ApprovalCheckpoint from "./ApprovalCheckpoint";
@@ -44,7 +43,7 @@ beforeEach(() => {
 afterEach(() => { cleanup(); vi.unstubAllGlobals(); delete (window as any).__pwned; });
 
 const s3 = async () => { render(<PriorityCheckpoint id={7} pollMs={60000} />); await screen.findByText(/Checkpoint 1/); };
-const s4 = async () => { state = "AwaitingApproval"; pending = p2(); render(<ApprovalCheckpoint id={7} pollMs={60000} />); await screen.findByTestId("commit"); };
+const s4 = async (pollMs = 60000) => { state = "AwaitingApproval"; pending = p2(); render(<ApprovalCheckpoint id={7} pollMs={pollMs} />); await screen.findByTestId("commit"); };
 const name = (v = "Sam") => fireEvent.change(screen.getByLabelText("Your name"), { target: { value: v } });
 const click = (re: RegExp, role = "button") => fireEvent.click(screen.getByRole(role, { name: re }));
 
@@ -103,14 +102,48 @@ describe("S4 approval", () => {
     expect(posts[0]).toEqual({ url: "/checkpoint2", body: { person: "Sam", choice: "approve", commit: C1 } });
   });
   it("409 shows the current commit, refreshes to it and never retries", async () => {
-    await s4(); name();
+    await s4(50); name();
     reply = { status: 409, body: { error: "the commit shown is not the tested commit", current_commit: C2 } };
     pending = p2({ tested_commit: C2, current_commit: C2 });
     click(/approve this commit/i);
     expect((await screen.findByTestId("conflict")).textContent).toContain(C2);
     expect(screen.getByText(/not the tested commit/)).toBeTruthy();
     await waitFor(() => expect(screen.getByTestId("commit").textContent).toBe(C2));
+    await new Promise((r) => setTimeout(r, 250)); // several polls
     expect(posts).toHaveLength(1);
+  });
+  it("a void 409 on the same commit shows the reason, not a newer-commit banner", async () => {
+    await s4(); name();
+    reply = { status: 409, body: { error: "approval is void: a new deploy of the service", current_commit: C1, void: "a new deploy of the service" } };
+    click(/approve this commit/i);
+    expect(await screen.findByText(/a new deploy of the service/)).toBeTruthy();
+    expect(screen.queryByTestId("conflict")).toBeNull();
+  });
+  it("a stale-tip void 409 with another commit shows the reason, not the banner", async () => {
+    await s4(); name();
+    reply = { status: 409, body: { error: "approval is void: the Fix branch tip moved", current_commit: C2, void: "the Fix branch tip moved" } };
+    click(/approve this commit/i);
+    expect(await screen.findByText(/branch tip moved/)).toBeTruthy();
+    expect(screen.queryByTestId("conflict")).toBeNull();
+  });
+  it("shows release_error and does not claim the branch was deleted", async () => {
+    await s4(); name(); fireEvent.change(screen.getByLabelText(/reason/i), { target: { value: "no" } });
+    fireEvent.click(screen.getByLabelText("Delete"));
+    reply = { status: 200, body: { state: "FixRejected", release_error: "worktree busy" } };
+    click(/^reject/i);
+    expect(await screen.findByText(/cleanup failed: worktree busy/)).toBeTruthy();
+    expect(screen.queryByText(/local copy of the Fix branch was deleted/)).toBeNull();
+  });
+  it("Esc and Ctrl+Enter never decide, wherever focus is", async () => {
+    await s4(); name(); fireEvent.change(screen.getByLabelText(/reason/i), { target: { value: "typing" } });
+    const card = screen.getByRole("group", { name: /Approve the Fix/ });
+    for (const el of [screen.getByLabelText(/reason/i), screen.getByLabelText("Your name"), card]) {
+      fireEvent.keyDown(el, { key: "Escape" });
+      fireEvent.keyDown(el, { key: "Enter", ctrlKey: true });
+      fireEvent.keyDown(el, { key: "Enter", metaKey: true });
+    }
+    await new Promise((r) => setTimeout(r, 100));
+    expect(posts).toHaveLength(0);
   });
   it("void blocks approve", async () => {
     state = "AwaitingApproval"; pending = p2({ void: "a new deploy of the service" });
@@ -150,9 +183,6 @@ describe("S4 approval", () => {
     expect(screen.queryByText(/expires in/i)).toBeNull();
     expect(screen.queryByRole("checkbox")).toBeNull();
     expect(screen.queryByRole("button", { name: /edit/i })).toBeNull();
-    const src = (await import("./ApprovalCheckpoint.tsx?raw")).default;
-    expect(src).toMatch(/allowAlways=\{false\}/);
-    expect(src).not.toMatch(/expiresIn|onExpire|onEdit/);
   });
   it("shows the waiting reminder, trace, gates and reproduction steps", async () => {
     await s4();

@@ -47,4 +47,3 @@ export async function loadCheckpoint(id: number): Promise<CheckpointData> {
 
 export const postCheckpoint1 = (id: number, b: Record<string, unknown>) => post(`/incidents/${id}/checkpoint1`, b);
 export const postCheckpoint2 = (id: number, b: Record<string, unknown>) => post(`/incidents/${id}/checkpoint2`, b);
-export const markRecovered = (id: number, person: string) => post(`/incidents/${id}/recovered`, { person });

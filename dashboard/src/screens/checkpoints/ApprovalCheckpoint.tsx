@@ -9,7 +9,7 @@ import type { Evidence } from "../incident/api";
 import { Ext, DiffView } from "../incident/views";
 import "../incident/incident.css";
 import { ApprovalCard, type ApprovalStatus } from "./approval-card";
-import { CkError, loadCheckpoint, markRecovered, postCheckpoint2, type CheckpointData, type Gates } from "./api";
+import { CkError, loadCheckpoint, postCheckpoint2, type CheckpointData, type Gates } from "./api";
 import "./checkpoints.css";
 import { body2, waitingSince, waitingText } from "./model";
 
@@ -68,27 +68,25 @@ function Page({ id, pollMs }: { id: number; pollMs?: number }) {
     try {
       const res = await postCheckpoint2(id, r.body);
       setDone(choice === "approve" ? `Fix approved: ${String(res.branch ?? pending?.branch ?? "")} at ${String(res.commit ?? commit)}. Merging and deploying are yours; the platform does not do them.`
-        : choice === "reject" ? `Fix rejected. ${keep ? "The Fix branch was kept." : "The platform's local copy of the Fix branch was deleted; delete the pushed branch on GitHub yourself."}`
+        : choice === "reject" ? `Fix rejected. ${keep ? "The Fix branch was kept." : res.release_error ? "The Fix branch may not have been deleted (see below); delete the pushed branch on GitHub yourself." : "The platform's local copy of the Fix branch was deleted; delete the pushed branch on GitHub yourself."}`
         : "Changes requested: the platform is reworking the Fix.");
+      if (res.release_error) setErr(`The decision was recorded, but cleanup failed: ${String(res.release_error)}`);
       if (choice !== "request_changes") setStatus(choice === "approve" ? "approved" : "denied");
       void refresh();
       return true;
     } catch (e) {
       if (e instanceof CkError && e.status === 409) {
-        setConflict(e.body.current_commit ?? undefined);
+        const cur = e.body.current_commit;
+        // Only a different commit with no void reason is "a newer commit"; a void (new deploy, stale tip) shows the server's reason.
+        setConflict(!e.body.void && cur && cur !== commit ? cur : undefined);
         void refresh(); // the card now shows the current commit; the engineer must approve again by hand (AC-11)
       }
-      setErr(msg(e));
+      setErr(msg(e) + (e instanceof CkError && e.body.void && !msg(e).includes(e.body.void) ? ` (${e.body.void})` : ""));
       return false;
     } finally {
       sending.current = false;
       setBusy(false);
     }
-  };
-
-  const recover = async () => {
-    if (!person.trim()) return setErr("Your name is required.");
-    try { await markRecovered(id, person.trim()); setErr(undefined); void refresh(); } catch (e) { setErr(msg(e)); }
   };
 
   return (
@@ -100,19 +98,14 @@ function Page({ id, pollMs }: { id: number; pollMs?: number }) {
         <>
           <p className="inc-text" role="status">{name} is not waiting at checkpoint 2 ({incident.state}).{" "}
             {pending?.checkpoint === 1 && <a href={`#/incidents/${id}/priority`}>Verify the Priority</a>}</p>
-          {(incident.state === "FixApproved" || incident.state === "FixRejected") && (
-            <div className="ck-fields">
-              <TextField label="Your name" value={person} onChange={(e) => setPerson(e.target.value)} />
-              <div className="ck-actions"><Button variant="secondary" onClick={() => void recover()}>Mark recovered</Button></div>
-              {err && <p className="form-error" role="alert">{err}</p>}
-            </div>
-          )}
         </>
       ) : (
         <>
           <p className="inc-alert" role="status" data-testid="waiting">{waitingText(waitingSince(timeline, 2))}. Nothing is approved or denied automatically.</p>
           {voidWhy && <p className="inc-alert" data-tone="danger" role="alert" data-testid="void">Approval is void: {voidWhy}. Approving is blocked.</p>}
+          <div onKeyDownCapture={(e) => { if (e.key === "Escape" || (e.key === "Enter" && (e.ctrlKey || e.metaKey))) e.preventDefault(); }}>
           <ApprovalCard
+            shortcuts={false}
             title={`Approve the Fix for ${name}`}
             description={<>{incident.symptom} · <span className="inc-mono">{pending?.branch ?? "no branch"}</span></>}
             details={[
@@ -140,6 +133,7 @@ function Page({ id, pollMs }: { id: number; pollMs?: number }) {
               {err && <p className="form-error" role="alert">{err}</p>}
             </div>
           </ApprovalCard>
+          </div>
 
           <section className="inc-card" aria-label="Trace">
             <h2>Trace: evidence → cause → change → tests</h2>
