@@ -122,14 +122,16 @@ class Rig:
         self.base = git(repo, "rev-parse", "HEAD")
         self.gate_script = defaultdict(deque, {h: deque(v) for h, v in (gate_script or {}).items()})
         self.gate_calls = []
+        self.on_gates, self.push_crash = None, False
         self.model = Model(self.events, scripts, delay)
         self.handlers = self.make()
 
     def make(self, model=None):
         self.model = model or self.model
-        return fix.make_handlers(backend=self.model, connect=lambda: psycopg.connect(self.dsn, autocommit=True),
+        self.fixer = fix.make_fixer(backend=self.model, connect=lambda: psycopg.connect(self.dsn, autocommit=True),
                                  gates=self.gates, confirm_fails=self.confirm, push=self.push, repo=self.repo,
                                  base=self.base, workdir=self.tmp / "work")
+        return self.fixer.handlers
 
     def confirm(self, sb, path):
         """Stand-in for the container: really run the new test against the base code."""
@@ -144,6 +146,8 @@ class Rig:
         self.events.append(("gates", h))
         self.gate_calls.append((h, sha))
         nxt = self.gate_script[h].popleft() if self.gate_script[h] else None
+        if self.on_gates:
+            self.on_gates()
         if isinstance(nxt, BaseException):
             raise nxt
         tamper = sandbox.check_tamper(sb, sha)
@@ -155,6 +159,9 @@ class Rig:
     def push(self, repo_dir, branch, incident_id):
         assert branch.startswith("fix/")
         self.pushes.append((branch, git(self.repo, "rev-parse", f"refs/heads/{branch}")))
+        if self.push_crash:
+            self.push_crash = False
+            raise RuntimeError("crash after push, before the marker")
 
     def incident(self, hyps=1, secret_in_evidence=False):
         with psycopg.connect(self.dsn, autocommit=True, row_factory=dict_row) as c:
@@ -332,9 +339,25 @@ def test_at_most_two_hypotheses_tested_in_parallel(rig):
     assert r.val("SELECT status FROM hypothesis WHERE id=3") == "proposed"
 
 
-def test_parallel_run_never_exceeds_cap(monkeypatch):
-    """run_parallel (the worker's cap) is what fix.py uses for tests."""
-    assert fix.run_parallel.__module__ == "aisre.worker" and fix.TEST_CAP == 2 and fix.HYP_TESTS == 2
+def test_run_parallel_cap_and_fix_uses_it(rig, monkeypatch):
+    live, peak, lock = [0], [0], threading.Lock()
+
+    def task():
+        with lock:
+            live[0] += 1
+            peak[0] = max(peak[0], live[0])
+        time.sleep(0.05)
+        with lock:
+            live[0] -= 1
+    fix.run_parallel([task] * 6, cap=fix.TEST_CAP)
+    assert peak[0] == 2
+    caps = []
+    real = fix.run_parallel
+    monkeypatch.setattr(fix, "run_parallel", lambda tasks, cap=None: caps.append(cap) or real(tasks, cap=cap))
+    r = rig({1: [reproduce_step(), fix_step()]})
+    r.incident()
+    r.worker().step()
+    assert caps == [2, 2]  # reproduce and write fix both run with the NFR-18 cap
 
 
 def test_rework_on_request_changes_after_restart(rig):
@@ -404,8 +427,11 @@ def test_rerun_is_idempotent(rig):
     assert [x[0] for x in attempts(r, h)] == [1, 2]
     calls = len(r.events)
     r.db.execute("DELETE FROM checkpoint WHERE stage='write fix'")
+    r.db.execute("UPDATE hypothesis SET status='testing' WHERE id=%s", (h,))
     r.stage("write fix")  # recorded pass: no model call, no gate run, no new row
     assert len(r.events) == calls and [x[0] for x in attempts(r, h)] == [1, 2]
+    assert r.val("SELECT status FROM hypothesis WHERE id=%s", h) == "confirmed"  # the early return re-asserts it
+    assert r.val("SELECT count(*) FROM timeline_entry WHERE action='reproduction confirmed'") == 1
     r.stage("test")
     r.db.execute("DELETE FROM checkpoint WHERE stage='test'")
     r.stage("test")
@@ -446,3 +472,165 @@ def test_masking(rig):
         for row in r.db.execute(f"SELECT {cols} FROM {t}").fetchall():
             assert TOKEN not in " ".join(str(c) for c in row), t
     assert r.val("SELECT count(*) FROM attempt WHERE test_output LIKE %s", "%pytest output%") >= 1
+
+
+def test_release_after_winner_and_after_restart(rig):
+    r = rig({1: [reproduce_step(), fix_step()]})
+    iid = r.incident()
+    r.worker().step()
+    branch = f"fix/incident-{iid}-h{r.hids[0]}"
+    wt = r.tmp / "work" / branch.replace("/", "_") / "wt"
+    assert wt.exists()
+    r.fixer.release(r.db, iid, keep_branch=True)
+    assert not wt.exists() and r.branches() == [branch]  # Sandbox gone, Fix branch kept
+    # restart: a fresh Fixer (empty registry) rebuilds the Sandbox from the stored branch and deletes the branch too
+    r2 = fix.make_fixer(backend=r.model, connect=lambda: psycopg.connect(r.dsn, autocommit=True), gates=r.gates,
+                        confirm_fails=r.confirm, push=r.push, repo=r.repo, base=r.base, workdir=r.tmp / "work")
+    r.fixer.sandboxes.clear()
+    r2.release(r.db, iid, keep_branch=False)
+    assert r.branches() == []
+
+
+def test_release_with_live_worktree_but_no_registry_entry(rig):
+    r3 = rig({1: [reproduce_step(), fix_step()]})
+    iid3 = r3.incident()
+    r3.worker().step()
+    wt3 = r3.tmp / "work" / f"fix_incident-{iid3}-h{r3.hids[0]}" / "wt"
+    assert wt3.exists()
+    fix.make_fixer(repo=r3.repo, base=r3.base, workdir=r3.tmp / "work").release(r3.db, iid3, keep_branch=False)
+    assert not wt3.exists() and r3.branches() == []
+
+
+def test_rework_exhausted_releases_sandbox(rig):
+    r = rig({1: [reproduce_step(), fix_step()]})
+    iid = r.incident()
+    r.worker().step()
+    h = r.hids[0]
+    wt = r.tmp / "work" / f"fix_incident-{iid}-h{h}" / "wt"
+    r.db.execute("INSERT INTO decision (incident_id, checkpoint, choice, person, reason) VALUES (%s,2,'request changes','eng','no')", (iid,))
+    r.db.execute("UPDATE incident SET state='Fixing' WHERE id=%s", (iid,))
+    r.db.execute("INSERT INTO job (incident_id) VALUES (%s)", (iid,))
+    bad = fix_step("def total(items):\n    return 0\n")
+    r.model.fakes[h] = FakeModel([Step(bad[0])] * 3)
+    r.model.writes[h] = deque([bad[1]] * 3)
+    r.gate_script[h] = deque(["build"] * 3)
+    r.worker("w2").step()
+    assert not wt.exists() and r.branches() == [f"fix/incident-{iid}-h{h}"]
+
+
+@pytest.mark.parametrize("bad", ["tests/a;curl x|sh;.py", "tests/../x.py", "app.py", "/etc/x.py", "tests/a b.py", "tests/x.py\n"])
+def test_unsafe_test_path_is_refused(rig, bad):
+    r = rig({1: [("{\"test_path\": %s}" % json.dumps(bad), {"tests/test_repro.py": REPRO})]})
+    iid = r.incident()
+    r.worker().step()
+    h = r.hids[0]
+    assert "invalid test path" in r.val("SELECT status_reason FROM hypothesis WHERE id=%s", h)
+    assert ("confirm", h) not in r.events and r.pushes == [] and r.branches() == []
+    assert r.val("SELECT state FROM incident WHERE id=%s", iid) == "Inconclusive"
+
+
+def test_attempt_diff_is_base_to_commit_and_reproduce_hint_is_quoted(rig):
+    r = rig({1: [reproduce_step(), fix_step()]})
+    iid = r.incident()
+    r.worker().step()
+    d = r.val("SELECT diff FROM attempt")
+    assert "tests/test_repro.py" in d and "app.py" in d  # the reproduction test is part of the reviewed change
+    res = r.val("SELECT result FROM checkpoint WHERE incident_id=%s AND stage='test'", iid)
+    assert res["reproduce"] == f"git checkout fix/incident-{iid}-h{r.hids[0]} && python -m pytest tests/test_repro.py"
+
+
+def test_oversized_diff_fails_the_attempt(rig, monkeypatch):
+    monkeypatch.setattr(fix, "DIFF_CAP", 50)
+    big = fix_step()
+    r = rig({1: [reproduce_step(), big, big, big]})
+    iid = r.incident()
+    r.worker().step()
+    rows = attempts(r, r.hids[0])
+    assert [x[3] for x in rows] == ["diff too large to review"] * 3
+    assert r.gate_calls == [] and r.val("SELECT count(*) FROM attempt WHERE diff <> ''") == 0
+    assert r.val("SELECT state FROM incident WHERE id=%s", iid) == "Inconclusive"
+
+
+def test_rework_diff_is_base_to_commit(rig):
+    r = rig({1: [reproduce_step(), fix_step()]})
+    iid = r.incident()
+    r.worker().step()
+    h = r.hids[0]
+    r.db.execute("INSERT INTO decision (incident_id, checkpoint, choice, person, reason) VALUES (%s,2,'request changes','eng','x')", (iid,))
+    r.db.execute("UPDATE incident SET state='Fixing' WHERE id=%s", (iid,))
+    r.db.execute("INSERT INTO job (incident_id) VALUES (%s)", (iid,))
+    r.handlers = r.make(Model(r.events, {h: [fix_step("def total(items):\n    return sum(i['price'] for i in items)\n")]}))
+    r.worker("w2").step()
+    d = r.val("SELECT diff FROM attempt a JOIN hypothesis_test t ON t.id=a.test_id WHERE t.hypothesis_id=%s ORDER BY t.id DESC LIMIT 1", h)
+    assert "tests/test_repro.py" in d
+
+
+def test_cancel_mid_loop_stops_attempts_and_push(rig):
+    r = rig({1: [reproduce_step(), fix_step("def total(items):\n    return 0\n"), fix_step()]}, gate_script={1: ["build"]})
+    iid = r.incident()
+    r.on_gates = lambda: r.db.execute("UPDATE incident SET state='Cancelled' WHERE id=%s", (iid,))
+    r.worker().step()
+    assert [x[0] for x in attempts(r, r.hids[0])] == [1]
+    assert [e for e in r.events if e[:2] == ("model", "fix")].__len__() == 1
+    assert r.pushes == [] and r.val("SELECT state FROM incident WHERE id=%s", iid) == "Cancelled"
+    assert r.val("SELECT status FROM hypothesis WHERE id=%s", r.hids[0]) == "testing"  # not refuted by a cancel
+    assert r.val("SELECT count(*) FROM checkpoint WHERE incident_id=%s AND stage='test'", iid) == 0
+
+
+def test_cancel_before_push_pushes_nothing(rig):
+    r = rig({1: [reproduce_step(), fix_step()]})
+    iid = r.incident()
+    r.stage("reproduce")
+    r.stage("write fix")
+    r.db.execute("UPDATE incident SET state='Cancelled' WHERE id=%s", (iid,))
+    r.stage("test")
+    assert r.pushes == []
+
+
+def test_test_stage_refuses_when_tip_differs_from_gated_commit(rig):
+    r = rig({1: [reproduce_step(), fix_step()]})
+    iid = r.incident()
+    h = r.hids[0]
+    r.stage("reproduce")
+    r.stage("write fix")
+    git(r.repo, "update-ref", f"refs/heads/fix/incident-{iid}-h{h}", r.base)  # someone moved the branch
+    with pytest.raises(RuntimeError, match="not the gated commit"):
+        r.handlers["test"](Ctx(r.db, 1, iid, 1, "test", "w1"))
+    assert r.pushes == []
+
+
+def test_crash_between_push_and_marker_repushes_same_commit_once_more(rig):
+    r = rig({1: [reproduce_step(), fix_step()]})
+    iid = r.incident()
+    h = r.hids[0]
+    r.stage("reproduce")
+    r.stage("write fix")
+    r.push_crash = True
+    with pytest.raises(RuntimeError, match="crash after push"):
+        r.stage("test")
+    r.stage("test")
+    assert len(r.pushes) == 2 and r.pushes[0] == r.pushes[1]  # same ref, same commit: a no-op remotely
+    assert r.branches() == [f"fix/incident-{iid}-h{h}"]
+    assert r.val("SELECT count(*) FROM timeline_entry WHERE action='fix branch pushed'") == 1
+    r.db.execute("DELETE FROM checkpoint WHERE stage='test'")
+    r.stage("test")
+    assert len(r.pushes) == 2  # the marker now stops any further push
+
+
+def test_paused_with_two_hypotheses_in_parallel(rig):
+    r = rig({1: [LoginRequired("expired")], 2: [LoginRequired("expired")]})
+    iid = r.incident(hyps=2)
+    with pytest.raises(Paused):
+        r.handlers["reproduce"](Ctx(r.db, 1, iid, 1, "reproduce", "w1"))
+    assert r.val("SELECT count(*) FROM hypothesis_test") == 0
+    assert r.val("SELECT count(*) FROM hypothesis WHERE status<>'proposed'") == 0
+    assert r.val("SELECT count(*) FROM attempt") == 0 and r.pushes == []
+
+
+def test_config_is_validated_up_front(db, monkeypatch):
+    for k in ("AISRE_REPO_CLONE", "AISRE_BASE_COMMIT", "AISRE_GITHUB_REPO", "AISRE_IMPORT_MODULE"):
+        monkeypatch.delenv(k, raising=False)
+    with pytest.raises(RuntimeError) as e:
+        fix.make_handlers()["reproduce"](Ctx(db, 1, 1, 1, "reproduce", "w1"))
+    for k in ("AISRE_REPO_CLONE", "AISRE_BASE_COMMIT", "AISRE_GITHUB_REPO", "AISRE_IMPORT_MODULE"):
+        assert k in str(e.value)

@@ -18,9 +18,11 @@ Heartbeats come from the worker's own heartbeat thread, so long stages need no c
 """
 import json
 import os
+import re
 import shlex
 import shutil
 import tempfile
+import threading
 import uuid
 from contextlib import closing
 from pathlib import Path
@@ -29,14 +31,18 @@ from aisre import db
 from aisre.adapters import GitHubAdapter
 from aisre.masking import mask, mask_text
 from aisre.model import Escalate, call_model
-from aisre.sandbox import _clean, _git, _image, _pytest, _run, _with_xml
+# ponytail: private sandbox helpers used on purpose (sandbox/ is out of scope for T10): _git, _image, _run, _with_xml, _pytest.
+# Upgrade path: a public sandbox.confirm_fails(sb, path) and a public sandbox git API, then drop these imports.
+from aisre.sandbox import _git, _image, _pytest, _run, _with_xml
 from aisre.worker import TEST_CAP, run_parallel
 import aisre.sandbox as sandbox
 
 HYP_TESTS = 2        # at most 2 Hypothesis tests per Incident (SPEC data model, NFR-18)
 MAX_ATTEMPTS = 3     # FR-11
 BODY_CAP = 3000      # chars of one evidence body shown to the model
-DIFF_CAP = 100_000
+DIFF_CAP = 100_000   # chars of masked diff stored per attempt; larger fails the attempt (a reviewer must be able to read it)
+TEST_PATH = re.compile(r"tests/[A-Za-z0-9_./-]+\.py")  # validated before the path reaches git, pytest or a shell hint
+_GIT = threading.Lock()  # serialises repo-mutating git (worktree add/remove/prune, branch -D) across the parallel tests
 _IDENT = ["-c", "user.name=aisre", "-c", "user.email=aisre@localhost"]
 _JUNK = ["--", ".", ":!**/__pycache__/**", ":!*.pyc"]
 
@@ -60,7 +66,10 @@ def _confirm_fails(sb, path):
     """The new test must fail cleanly (one failure, no errors/skips) at the base code, inside the Sandbox container."""
     nonce = uuid.uuid4().hex
     r = _run(sb, _image(sb), sb.wt, _with_xml(shlex.quote(path), nonce))
-    return r["exit_code"] == 1 and _clean(_pytest(r, nonce), failed=1), r["output"]
+    c = _pytest(r, nonce)
+    ok = (r["exit_code"] == 1 and c is not None and c.get("passed", 0) == 0 and c.get("failed", 0) >= 1
+          and not any(c.get(k, 0) for k in ("errors", "skipped", "xfailed", "xpassed", "deselected")))
+    return ok, r["output"]
 
 
 def _push(repo_dir, branch, incident_id):
@@ -138,6 +147,7 @@ class Fixer:
         self.backend, self.connect = backend, connect or _connect
         self.gates, self.confirm_fails, self.push = gates or sandbox.run_gates, confirm_fails or _confirm_fails, push or _push
         self._repo, self._base, self._work, self.import_module = repo, base, workdir, import_module
+        self.default_gates, self.default_push = gates is None, push is None
         self.sandboxes = {}  # hypothesis id -> live Sandbox. ponytail: in memory; a restart rebuilds it from git (see _open)
 
     # --- config / sandbox ----------------------------------------------------------------------
@@ -147,7 +157,22 @@ class Fixer:
 
     @property
     def base(self):
-        return self._base or os.environ["AISRE_BASE_COMMIT"]  # ponytail: base commit from env until deploys supply it
+        # ponytail: ONE base commit (env) for every incident until deploys supply the failing deploy's parent per incident.
+        return self._base or os.environ["AISRE_BASE_COMMIT"]
+
+    def check_config(self):
+        """Fail fast, naming everything that is missing (gate 3 must never silently skip its import check)."""
+        miss = []
+        if not (self._repo or os.environ.get("AISRE_REPO_CLONE")):
+            miss.append("AISRE_REPO_CLONE")
+        if not (self._base or os.environ.get("AISRE_BASE_COMMIT")):
+            miss.append("AISRE_BASE_COMMIT")
+        if self.default_push and not os.environ.get("AISRE_GITHUB_REPO"):
+            miss.append("AISRE_GITHUB_REPO")
+        if self.default_gates and not self.import_module:
+            miss.append("AISRE_IMPORT_MODULE")
+        if miss:
+            raise RuntimeError("fix loop is not configured, missing: " + ", ".join(miss))
 
     def _root(self, branch):
         return Path(self._work or Path(tempfile.gettempdir()) / "aisre-fix") / branch.replace("/", "_")
@@ -156,12 +181,18 @@ class Fixer:
         """A new worktree on a fix/* branch at the base. A stale branch/worktree of the same name (crash) is thrown away
         first, so the name never forks into a second Fix branch."""
         root = self._root(branch)
+        with _GIT:
+            self._rm_branch(branch)
+            self.sandboxes[hid] = sandbox.create(self.repo, self.base, branch, root=root)
+        return self.sandboxes[hid]
+
+    def _rm_branch(self, branch):
+        """No registry entry (restart) or stale leftovers: remove the worktree, prune, delete the branch. Call under _GIT."""
+        root = self._root(branch)
         _git(self.repo, "worktree", "remove", "--force", str(root / "wt"), check=False)
         _git(self.repo, "worktree", "prune", check=False)
         _git(self.repo, "branch", "-D", branch, check=False)
         shutil.rmtree(root, ignore_errors=True)
-        self.sandboxes[hid] = sandbox.create(self.repo, self.base, branch, root=root)
-        return self.sandboxes[hid]
 
     def _open(self, hid, branch, info, at):
         """The live Sandbox for a hypothesis, rebuilt from git after a restart: base -> lock the test -> reset to `at`."""
@@ -175,10 +206,22 @@ class Fixer:
 
     def _drop(self, hid, branch):
         sb = self.sandboxes.pop(hid, None)
-        if sb:
-            sandbox.destroy(sb, keep_branch=False)
-        else:
-            _git(self.repo, "branch", "-D", branch, check=False)
+        with _GIT:
+            if sb:
+                sandbox.destroy(sb, keep_branch=False)
+            else:
+                self._rm_branch(branch)
+
+    def release(self, conn, incident_id, keep_branch=True):
+        """NFR-21: throw the Sandboxes (worktrees, containers, scratch dirs) of an incident away; T11 calls this at
+        checkpoint 2 and on cancel. Works after a restart: the Sandbox is rebuilt from the stored branch names."""
+        for hid, branch in conn.execute("SELECT DISTINCT hypothesis_id, branch FROM hypothesis_test WHERE incident_id=%s "
+                                        "AND branch IS NOT NULL", (incident_id,)).fetchall():
+            sb = self.sandboxes.pop(hid, None)
+            root = self._root(branch)
+            sb = sb or sandbox.Sandbox("released", self.repo, self.base, branch, root, root / "wt")
+            with _GIT:
+                sandbox.destroy(sb, keep_branch=keep_branch)
 
     def _model(self, conn, iid, stage, prompt, schema, policy, sb):
         prot = lambda p: _protected(sb, p)  # noqa: E731
@@ -198,7 +241,10 @@ class Fixer:
                 return self._refute(conn, hid, tid, branch, f"model output unusable ({e})")
             tid = _test_row(conn, iid, hid, branch, 1)
             conn.execute("UPDATE hypothesis SET status='testing' WHERE id=%s", (hid,))
-            path = sandbox._norm(r.data["test_path"])
+            raw = r.data["test_path"]
+            if not TEST_PATH.fullmatch(raw) or ".." in raw:  # nothing outside tests/*.py ever reaches git, pytest or a shell
+                return self._refute(conn, hid, tid, branch, f"invalid test path {raw[:80]!r}")
+            path = raw
             changed = [f for f in _git(sb.wt, "status", "--porcelain", "-z", "--untracked-files=all").decode().split("\0") if f]
             if [c[3:] for c in changed] != [path]:  # exactly the new test; nothing else touched before the test fails
                 return self._refute(conn, hid, tid, branch, "reproduction changed files other than the new test")
@@ -213,8 +259,11 @@ class Fixer:
             _git(sb.wt, *_IDENT, "commit", "-q", "-m",
                  f"Reproduction test for hypothesis {hid}\n\nIncident: {iid}\nHypothesis: {hid}\n"
                  f"Evidence: {','.join(map(str, sup))}")
-            _timeline(conn, iid, "reproduction confirmed", mask_text(f"hypothesis {hid}: {path} fails at base"), "reproduce")
-            return {"hypothesis_id": hid, "test_id": tid, "branch": branch, "test_path": path, "repro_commit": _sha(sb),
+            note = mask_text(f"hypothesis {hid}: {path} fails at base")
+            if not conn.execute("SELECT 1 FROM timeline_entry WHERE incident_id=%s AND action='reproduction confirmed' "
+                                "AND output_summary=%s", (iid, note)).fetchone():  # a re-run adds no second row
+                _timeline(conn, iid, "reproduction confirmed", note, "reproduce")
+            return {"hypothesis_id": hid, "test_id": tid, "branch": branch, "test_path": mask_text(path), "repro_commit": _sha(sb),
                     "output": mask_text(out)[-1000:]}
 
     def _refute(self, conn, hid, tid, branch, why):
@@ -225,6 +274,7 @@ class Fixer:
         return {"hypothesis_id": hid, "refuted": why}
 
     def reproduce(self, ctx):
+        self.check_config()
         conn, iid = ctx.conn, ctx.incident_id
         ids = [r[0] for r in conn.execute("SELECT id FROM hypothesis WHERE incident_id=%s ORDER BY rank, id LIMIT %s",
                                           (iid, HYP_TESTS))]
@@ -249,9 +299,13 @@ class Fixer:
             done = conn.execute("SELECT attempt_number, commit_sha, gate_results->>'passed' FROM attempt WHERE test_id=%s "
                                 "ORDER BY attempt_number", (tid,)).fetchall()
             if done and done[-1][2] == "true":  # re-run after the attempt was recorded
+                conn.execute("UPDATE hypothesis SET status='confirmed', status_reason=NULL WHERE id=%s", (hid,))
                 return {"hypothesis_id": hid, "test_id": tid, "passed": True, "commit": done[-1][1], "attempts": len(done)}
             sb = self._open(hid, branch, info, start)
             for n in range(len(done) + 1, MAX_ATTEMPTS + 1):
+                if _state(conn, iid) != "Fixing":  # cancelled (or moved) mid-loop: stop, write nothing more
+                    return {"hypothesis_id": hid, "test_id": tid, "passed": False, "commit": None, "attempts": n - 1,
+                            "cancelled": True}
                 _reset(sb, start)
                 past = "".join(f"\nAttempt {a} failed: {w}" for a, w in conn.execute(
                     "SELECT attempt_number, left(outcome_reason, 300) FROM attempt WHERE test_id=%s ORDER BY 1", (tid,)))
@@ -267,14 +321,16 @@ class Fixer:
                     sha, problem = _commit(sb, msg)
                 tid = tid or _test_row(conn, iid, hid, branch, rnd)
                 res = {"commit": sha, "tamper": [], "gates": {}, "passed": False}
-                if sha:
+                diff = mask_text(_git(sb.wt, "diff", sb.base, sha).decode(errors="replace")) if sha else ""  # base..sha: the whole change
+                if len(diff) > DIFF_CAP:  # never truncate silently: the reviewer must see the whole change
+                    problem, diff = "diff too large to review", ""
+                elif sha:
                     res = self.gates(sb, sha, self.import_module)
-                diff = _git(sb.wt, "diff", start, sha).decode(errors="replace") if sha else ""
                 why = problem or _gate_text(res)
                 outs = "\n".join(f"[{k}] {g['output']}" for k, g in res["gates"].items())
                 conn.execute("INSERT INTO attempt (test_id, attempt_number, commit_sha, diff, gate_results, test_output, "
                              "outcome_reason) VALUES (%s,%s,%s,%s,%s,%s,%s) ON CONFLICT DO NOTHING",
-                             (tid, n, sha, mask_text(diff)[:DIFF_CAP], json.dumps(mask(res)), mask_text(outs)[-4000:],
+                             (tid, n, sha, diff, json.dumps(mask(res)), mask_text(outs)[-4000:],
                               mask_text(why)))
                 if res["passed"]:
                     conn.execute("UPDATE hypothesis SET status='confirmed', status_reason=NULL WHERE id=%s", (hid,))
@@ -300,13 +356,18 @@ class Fixer:
         info = next(t for t in _checkpoint(conn, iid, "reproduce", 1)["tests"] if t["hypothesis_id"] == prev["hypothesis_id"])
         row = conn.execute("SELECT reason FROM decision WHERE incident_id=%s AND checkpoint=2 ORDER BY id DESC LIMIT 1",
                            (iid,)).fetchone()
-        return self._fixes([self.attempts(iid, ctx.round, info, prev["commit"], row[0] if row else None)])
+        res = self._fixes([self.attempts(iid, ctx.round, info, prev["commit"], row[0] if row else None)])
+        if res.get("end_state"):  # rework exhausted: the Sandbox has no further use (the pushed branch stays for the engineer)
+            self.release(conn, iid, keep_branch=True)
+        return res
 
     @staticmethod
     def _fixes(out):
         ok = [o for o in out if o["passed"]]
         res = {"summary": f"{len(ok)} of {len(out)} fixes passed all three gates", "fixes": out}
-        if not ok:
+        if any(o.get("cancelled") for o in out):  # the worker sees the cancelled incident and stops; no escalation
+            res["summary"] = "stopped: the incident left Fixing"
+        elif not ok:
             res.update(end_state="Inconclusive", summary="every hypothesis refuted or exhausted after 3 attempts")
         return res
 
@@ -320,16 +381,20 @@ class Fixer:
         hid, sha = win["hypothesis_id"], win["commit"]
         info = next(t for t in _checkpoint(conn, iid, "reproduce", 1)["tests"] if t["hypothesis_id"] == hid)
         branch = info["branch"]
-        tip = _git(self.repo, "rev-parse", f"refs/heads/{branch}").decode().strip()
         gates, diff = conn.execute("SELECT gate_results, diff FROM attempt WHERE test_id=%s AND commit_sha=%s",
                                    (win["test_id"], sha)).fetchone()
-        if tip != sha or not gates["passed"]:  # the gates must have run on the exact commit that gets pushed
-            raise RuntimeError(f"branch tip {tip[:8]} is not the gated commit {sha[:8]}")
+        if not gates["passed"]:
+            raise RuntimeError(f"attempt for {sha[:8]} did not pass its gates")
         for f in fixes:  # a Fix branch exists only for the chosen hypothesis
             if f["hypothesis_id"] != hid:
                 self._drop(f["hypothesis_id"], f"fix/incident-{iid}-h{f['hypothesis_id']}")
         with conn.transaction():
             _lock(conn, iid)
+            if _state(conn, iid) != "Fixing":  # cancelled while we worked: no push, nothing written
+                return {"summary": "stopped: the incident left Fixing"}
+            tip = _git(self.repo, "rev-parse", f"refs/heads/{branch}").decode().strip()
+            if tip != sha:  # the gates must have run on the exact commit that gets pushed
+                raise RuntimeError(f"branch tip {tip[:8]} is not the gated commit {sha[:8]}")
             pushed = conn.execute("SELECT 1 FROM timeline_entry WHERE incident_id=%s AND action='fix branch pushed' "
                                   "AND output_summary=%s", (iid, f"{branch}@{sha}")).fetchone()
             if not pushed:
@@ -339,7 +404,11 @@ class Fixer:
         return {"summary": f"Fix {sha[:8]} on {branch} passed all three gates", "hypothesis_id": hid,
                 "statement": mask_text(h[0]), "evidence": h[1], "branch": branch, "commit": sha, "diff": diff,
                 "gates": gates, "test_path": info["test_path"], "attempts": win["attempts"],
-                "reproduce": f"git checkout {branch} && python -m pytest {info['test_path']}"}
+                "reproduce": f"git checkout {shlex.quote(branch)} && python -m pytest {shlex.quote(info['test_path'])}"}
+
+
+def _state(conn, iid):
+    return conn.execute("SELECT state FROM incident WHERE id=%s", (iid,)).fetchone()[0]
 
 
 def _protected(sb, path):
@@ -349,10 +418,21 @@ def _protected(sb, path):
         return False
 
 
-def make_handlers(backend=None, connect=None, gates=None, confirm_fails=None, push=None, repo=None, base=None,
-                  workdir=None, import_module=None):
+def make_fixer(backend=None, connect=None, gates=None, confirm_fails=None, push=None, repo=None, base=None,
+               workdir=None, import_module=None):
     f = Fixer(backend, connect, gates, confirm_fails, push, repo, base, workdir, import_module or os.environ.get("AISRE_IMPORT_MODULE"))
-    return {"reproduce": f.reproduce, "write fix": f.write_fix, "test": f.test, "rework": f.rework}
+    f.handlers = {"reproduce": f.reproduce, "write fix": f.write_fix, "test": f.test, "rework": f.rework}
+    return f
 
 
-HANDLERS = make_handlers()
+def make_handlers(**kw):
+    return make_fixer(**kw).handlers
+
+
+_FIXER = make_fixer()
+HANDLERS = _FIXER.handlers
+
+
+def release(conn, incident_id, keep_branch=True):
+    """Public cleanup for T11 (checkpoint 2, cancel): destroy the incident's Sandboxes; keep or delete the Fix branches."""
+    _FIXER.release(conn, incident_id, keep_branch)
