@@ -357,12 +357,7 @@ describe("polling (AC-19)", () => {
 });
 
 describe("untrusted text", () => {
-  it.each([
-    ["Evidence"],
-    ["Commit"],
-    ["Attempts", `+ first\n${XSS}`],
-    ["Timeline"],
-  ])("shows <script> in the %s view as literal text and creates no script element", async (view) => {
+  it.each(["Evidence", "Commit", "Attempts", "Timeline"])("shows <script> in the %s view as literal text and creates no script element", async (view) => {
     await open(view);
     const hits = screen.getAllByText((_, el) => !!el && el.children.length === 0 && (el.textContent ?? "").includes("<script>window.__pwned = 1</script>"));
     expect(hits.length).toBeGreaterThan(0);
