@@ -37,7 +37,13 @@ NOTIFY = {"AwaitingPriority": "checkpoint_waiting", "AwaitingApproval": "checkpo
 CLAIMABLE = "(i.state IN ('Queued','Investigating','Fixing') OR (i.state='Paused' AND i.paused_reason='capacity'))"
 # Model pauses wait RESUME_DELAY after job.heartbeat_at (stamped on release). Token cap is never auto-resumed (NFR-06: only
 # the engineer acts, and the engineer's only action is Cancel).
-MODEL_RESUME = "(i.state='Paused' AND i.paused_reason NOT IN ('capacity','token cap reached') " "AND j.heartbeat_at <= now() - make_interval(secs => %s))"
+# Allow-list of model pauses that may resume on their own; these strings come from aisre.model (a test pins them). Token cap,
+# NULL and unknown reasons never auto-resume (NFR-06: the engineer's only action is Cancel).
+TRANSIENT_REASONS = ("model login required", "model timeout", "usage limit reached", "model provider unavailable")
+# ponytail: the delay is measured from job.heartbeat_at, stamped when the job is released. A crash between the pause and the
+# release lets the sweeper requeue with an older stamp, shortening the delay to ~60 s; acceptable. Upgrade path: a
+# job.resume_after column.
+MODEL_RESUME = "(i.state='Paused' AND i.paused_reason = ANY(%s) AND j.heartbeat_at <= now() - make_interval(secs => %s))"
 DOWN = (psycopg.OperationalError, psycopg.InterfaceError)
 HB_SECONDS = 10
 GUARD = "id=%s AND holder=%s AND status='running'"  # the lease: only the current holder may touch its job
@@ -184,7 +190,7 @@ class Worker:
                 f"AND (SELECT count(*) FROM job r JOIN incident ri ON ri.id=r.incident_id WHERE r.status='running' "
                 f"     AND ri.organization IS NOT DISTINCT FROM i.organization) < %s "
                 f"ORDER BY i.verified_priority NULLS LAST, (i.state='Paused') DESC, j.id "
-                f"LIMIT 1 FOR UPDATE OF j SKIP LOCKED", (self.resume_delay, ORG_CAP)).fetchone()
+                f"LIMIT 1 FOR UPDATE OF j SKIP LOCKED", (list(TRANSIENT_REASONS), self.resume_delay, ORG_CAP)).fetchone()
             if not row:
                 return None
             conn.execute("UPDATE job SET status='running', holder=%s, heartbeat_at=now() WHERE id=%s", (self.id, row[0]))
@@ -268,9 +274,14 @@ class Worker:
                         return
             except LeaseLost:
                 raise
-            except Paused:  # call_model already paused the incident and notified; release the job, no checkpoint
+            except Paused as e:  # call_model normally paused the incident and notified; release the job, no checkpoint
                 with conn.transaction():
-                    self._finish(conn, job_id, "queued", requeue=True)
+                    cur = conn.execute("SELECT state FROM incident WHERE id=%s", (iid,)).fetchone()[0]
+                    if cur in PHASES:  # raised without actually pausing: pause it now so notification and delay apply
+                        self.move(conn, iid, "Paused", str(e))
+                    # Cancelled/Stopped (or anything else not Paused): nothing to resume, close the job
+                    again = cur in PHASES or cur == "Paused"
+                    self._finish(conn, job_id, "queued" if again else "done", requeue=again)
                 return
             except IllegalTransition as e:
                 cur = conn.execute("SELECT state FROM incident WHERE id=%s", (iid,)).fetchone()[0]
