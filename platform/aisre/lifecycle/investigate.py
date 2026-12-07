@@ -3,8 +3,10 @@
 Register with the worker: Worker(handlers=HANDLERS) (or make_handlers(collect=..., backend=...) for tests).
 Both handlers are idempotent on the incident (ctx.key): evidence is stored once, hypotheses and the Priority proposal are
 written in one transaction together with a marker timeline entry, and a re-run returns the recorded outcome.
-Inconclusive (FR-09) is returned as end_state; the worker's move() creates the dashboard escalation notification.
-Fix branches are never touched here (zero Fix branches on the inconclusive path).
+Inconclusive (FR-09) is NOT an end_state here (the state diagram allows Inconclusive only from Fixing, T10): the checkpoint
+result carries outcome "inconclusive", every hypothesis with status and status_reason, the missing evidence and what would
+settle it, no Priority is proposed, and the worker's checkpoint_waiting notification is the escalation at checkpoint 1.
+Fix branches are never touched here.
 """
 import json
 import os
@@ -110,6 +112,7 @@ def _clean(data, valid):
         checks = [{"check": c, "answer": answered.get(c, {}).get("answer", "unknown"),
                    "evidence": keep(answered.get(c, {}).get("evidence"))} for c in DECIDING_CHECKS]
         hyps.append(dict(h, supporting=sup, contradicting=keep(h["contradicting"]), checks=checks))
+    # ponytail: coverage is model-reported and the order is a simple weighted sort, not a computed evidence-quality score.
     # FR-08: order by evidence quality (support minus strong contradiction), then symptom coverage; confidence first.
     hyps.sort(key=lambda h: (-CONF[h["confidence"]], -(len(h["supporting"]) - 2 * len(h["contradicting"])), -h["coverage"]))
     p = data["priority"]
@@ -118,12 +121,13 @@ def _clean(data, valid):
     return hyps, prio
 
 
-def _outcome(inconclusive, reason, needed, missing, prio=None, n=0):
-    out = {"summary": f"inconclusive: {reason}" if inconclusive else f"{n} hypotheses; proposed Priority {prio['level']}",
-           "missing": missing, "needed": needed}
-    if inconclusive:
-        out["end_state"] = "Inconclusive"
-    else:
+def _outcome(inconclusive, reason, needed, missing, hyps, prio):
+    out = {"outcome": "inconclusive" if inconclusive else "proposed", "missing": missing, "needed": needed,
+           "summary": f"inconclusive: {reason}" if inconclusive else f"{len(hyps)} hypotheses; proposed Priority {prio['level']}",
+           "hypotheses": [{"statement": mask_text(h["statement"]), "status": "proposed", "supporting": h["supporting"],
+                           "contradicting": h["contradicting"],
+                           "status_reason": "inconclusive: not confirmed" if inconclusive else None} for h in hyps]}
+    if not inconclusive:
         out["priority"] = prio
     return out
 
@@ -151,7 +155,7 @@ def hypotheses_and_priority(backend=None):
                 inconclusive = r.data["inconclusive"] or not hyps
                 reason = r.data["reason"] or ("no hypothesis cites evidence" if not hyps else "")
                 needed = r.data["missing_evidence"]
-        out = _outcome(inconclusive, mask_text(reason), [mask_text(n) for n in needed], missing, prio, len(hyps))
+        out = _outcome(inconclusive, mask_text(reason), [mask_text(n) for n in needed], missing, hyps, prio)
         with conn.transaction():
             _lock(conn, iid)
             if conn.execute("SELECT 1 FROM timeline_entry WHERE incident_id=%s AND action=%s", (iid, MARKER)).fetchone():

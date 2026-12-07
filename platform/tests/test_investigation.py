@@ -9,7 +9,6 @@ from aisre import api
 from aisre.db import init_schema
 from aisre.lifecycle.investigate import DECIDING_CHECKS, HANDLERS, make_handlers
 from aisre.model import FakeModel, Paused
-from aisre.states import TRANSITIONS
 from aisre.worker import Worker
 
 ADMIN_URL = "postgresql://aisre:aisre@localhost:5432/aisre"
@@ -23,13 +22,6 @@ def dsn():
         if not admin.execute("SELECT 1 FROM pg_database WHERE datname='aisre_test_investigation'").fetchone():
             admin.execute("CREATE DATABASE aisre_test_investigation")
     return TEST_URL
-
-
-@pytest.fixture(autouse=True)
-def investigating_may_end_inconclusive(monkeypatch):
-    # FR-09/AC-3 need Investigating -> Inconclusive, but states.py (T01) only has Fixing -> Inconclusive. Until that edge is
-    # added there (out of T09 scope), the tests add it for themselves; the line becomes a no-op once states.py has it.
-    monkeypatch.setitem(TRANSITIONS, "Investigating", TRANSITIONS["Investigating"] | {"Inconclusive"})
 
 
 @pytest.fixture
@@ -129,12 +121,24 @@ def test_hypotheses_cite_same_incident_evidence_and_are_repaired(db, dsn):  # FR
     assert val(db, "SELECT count(*) FROM hypothesis WHERE incident_id=%s", other) == 1
 
 
+def check_inconclusive(db, iid):
+    """Real worker transitions: checkpoint 1, one checkpoint_waiting escalation, no Priority, no Fix work."""
+    assert val(db, "SELECT state FROM incident WHERE id=%s", iid) == "AwaitingPriority"
+    assert val(db, "SELECT proposed_priority FROM incident WHERE id=%s", iid) is None
+    assert val(db, "SELECT count(*) FROM notification WHERE incident_id=%s AND kind='checkpoint_waiting'", iid) == 1
+    assert val(db, "SELECT count(*) FROM notification WHERE incident_id=%s AND kind='inconclusive'", iid) == 0
+    assert val(db, "SELECT count(*) FROM hypothesis_test WHERE incident_id=%s", iid) == 0  # zero Fix branches
+    res = val(db, "SELECT result FROM checkpoint WHERE incident_id=%s AND stage='hypotheses and priority'", iid)
+    assert res["outcome"] == "inconclusive" and "priority" not in res and "end_state" not in res
+    return res
+
+
 def test_hypothesis_without_valid_evidence_makes_incident_inconclusive(db, dsn):  # FR-07
     iid = new_incident(dsn)
     w, _ = worker(dsn, collect_ok, [answer([hyp([999])])])
     run(w)
     assert val(db, "SELECT count(*) FROM hypothesis WHERE incident_id=%s", iid) == 0
-    assert val(db, "SELECT state FROM incident WHERE id=%s", iid) == "Inconclusive"
+    check_inconclusive(db, iid)
 
 
 def test_ranking_and_deciding_checks_recorded(db, dsn):  # FR-06, FR-08
@@ -183,9 +187,7 @@ def test_malformed_output_twice_escalates_as_inconclusive(db, dsn):  # schema vi
     iid = new_incident(dsn)
     w, _ = worker(dsn, collect_ok, ["not json", '{"hypotheses": []}'])
     run(w)
-    assert val(db, "SELECT state FROM incident WHERE id=%s", iid) == "Inconclusive"
-    assert val(db, "SELECT count(*) FROM notification WHERE incident_id=%s AND kind='inconclusive'", iid) == 1
-    assert val(db, "SELECT proposed_priority FROM incident WHERE id=%s", iid) is None
+    check_inconclusive(db, iid)
 
 
 def test_inconclusive_logging_off_lists_missing_and_creates_no_fix_branch(db, dsn):  # FR-09, AC-3
@@ -195,21 +197,19 @@ def test_inconclusive_logging_off_lists_missing_and_creates_no_fix_branch(db, ds
                reason="logging is off for the failing path", missing_evidence=["application logs for /checkout"])
     w, _ = worker(dsn, only_diff, [a])
     run(w)
-    assert val(db, "SELECT state FROM incident WHERE id=%s", iid) == "Inconclusive"
-    assert val(db, "SELECT count(*) FROM notification WHERE incident_id=%s AND kind='inconclusive'", iid) == 1
-    res = val(db, "SELECT result FROM checkpoint WHERE incident_id=%s AND stage='hypotheses and priority'", iid)
+    res = check_inconclusive(db, iid)
     assert any("render_logs" in m for m in res["missing"]) and res["needed"] == ["application logs for /checkout"]
+    assert [(h["status"], h["status_reason"]) for h in res["hypotheses"]] == [("proposed", "inconclusive: not confirmed")]
     assert val(db, "SELECT count(*) FROM hypothesis WHERE incident_id=%s AND status='proposed' "
-                   "AND cardinality(supporting)>=1", iid) == 1  # every hypothesis keeps its status and evidence
-    assert val(db, "SELECT count(*) FROM hypothesis_test WHERE incident_id=%s", iid) == 0  # zero Fix branches
-    assert val(db, "SELECT proposed_priority FROM incident WHERE id=%s", iid) is None
+                   "AND cardinality(supporting)>=1 AND status_reason IS NOT NULL", iid) == 1
 
 
 def test_no_evidence_at_all_is_inconclusive_without_calling_the_model(db, dsn):  # FR-09
     iid = new_incident(dsn)
     w, fake = worker(dsn, lambda ctx: ([], [{"source": s, "reason": "degraded"} for s in ("render_logs", "github_diff")]), [])
     run(w)
-    assert val(db, "SELECT state FROM incident WHERE id=%s", iid) == "Inconclusive" and not fake.calls
+    res = check_inconclusive(db, iid)
+    assert not fake.calls and len(res["missing"]) == 2 and res["needed"]
 
 
 def test_rerun_of_stages_does_not_duplicate(db, dsn):  # idempotency (ctx.key)
