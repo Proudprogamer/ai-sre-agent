@@ -53,3 +53,13 @@ def test_startup_names_missing_vars(monkeypatch, tmp_path):
     with pytest.raises(RuntimeError) as e:
         _build(monkeypatch, tmp_path).build()
     assert all(k in str(e.value) for k in NEEDED)
+
+
+def test_api_raise_subcommand(monkeypatch, capsys):
+    import aisre.api
+    from aisre.api.__main__ import main
+    monkeypatch.setattr(dotenv, "load", lambda path=None: [])
+    seen = []
+    monkeypatch.setattr(aisre.api, "raise_incident", lambda *a: seen.append(a) or 7)
+    main(["raise", "checkout returns 500", "--service", "web"])
+    assert seen == [("checkout returns 500", "web", None)] and capsys.readouterr().out.strip() == "7"
