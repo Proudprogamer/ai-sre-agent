@@ -19,6 +19,7 @@ import psycopg
 
 from aisre.db import connect
 from aisre.masking import mask
+from aisre.model import Paused
 from aisre.states import IllegalTransition, transition
 
 log = logging.getLogger("aisre.worker")
@@ -26,6 +27,7 @@ log = logging.getLogger("aisre.worker")
 ORG_CAP = 2    # NFR-18: active incidents per organization
 TEST_CAP = 2   # NFR-18: parallel hypothesis tests per incident
 STALE_SECONDS = 60
+RESUME_DELAY = 300   # seconds before a model-paused incident (timeout, provider, usage limit, login) is retried
 INVESTIGATE = ["gather evidence", "hypotheses and priority"]   # then checkpoint 1
 FIX = ["reproduce", "write fix", "test"]                       # then checkpoint 2
 REWORK = ["rework", "test"]
@@ -33,6 +35,9 @@ PHASES = {"Investigating": (INVESTIGATE, "AwaitingPriority"), "Fixing": (FIX, "A
 NOTIFY = {"AwaitingPriority": "checkpoint_waiting", "AwaitingApproval": "checkpoint_waiting",
           "Inconclusive": "inconclusive", "Paused": "paused"}
 CLAIMABLE = "(i.state IN ('Queued','Investigating','Fixing') OR (i.state='Paused' AND i.paused_reason='capacity'))"
+# Model pauses wait RESUME_DELAY after job.heartbeat_at (stamped on release). Token cap is never auto-resumed (NFR-06: only
+# the engineer acts, and the engineer's only action is Cancel).
+MODEL_RESUME = "(i.state='Paused' AND i.paused_reason NOT IN ('capacity','token cap reached') " "AND j.heartbeat_at <= now() - make_interval(secs => %s))"
 DOWN = (psycopg.OperationalError, psycopg.InterfaceError)
 HB_SECONDS = 10
 GUARD = "id=%s AND holder=%s AND status='running'"  # the lease: only the current holder may touch its job
@@ -84,7 +89,9 @@ class Worker:
     # ponytail: claim order is Priority band first, then capacity-Paused, then FIFO. Paused-first overall would let a
     # yielded incident retake the slot it just freed for a higher-Priority one.
     # connect_fn must return a fresh autocommit connection on every call: the heartbeat thread owns and closes its own.
-    def __init__(self, connect_fn=_connect, handlers=None, worker_id=None, sleep=time.sleep, hb_interval=HB_SECONDS):
+    def __init__(self, connect_fn=_connect, handlers=None, worker_id=None, sleep=time.sleep, hb_interval=HB_SECONDS,
+                 resume_delay=RESUME_DELAY):
+        self.resume_delay = resume_delay
         self.hb_interval = hb_interval
         self.connect_fn, self.handlers, self.sleep = connect_fn, handlers or {}, sleep
         self.id = worker_id or f"{socket.gethostname()}-{os.getpid()}"
@@ -110,7 +117,7 @@ class Worker:
             raise LeaseLost(job_id)
 
     def _finish(self, conn, job_id, status="done", requeue=False):
-        sql = "UPDATE job SET status=%s" + (", holder=NULL" if requeue else "") + f" WHERE {GUARD}"
+        sql = "UPDATE job SET status=%s" + (", holder=NULL, heartbeat_at=now()" if requeue else "") + f" WHERE {GUARD}"
         if conn.execute(sql, (status, job_id, self.id)).rowcount == 0:
             raise LeaseLost(job_id)
 
@@ -173,11 +180,11 @@ class Worker:
                 return own
             row = conn.execute(
                 f"SELECT j.id, j.incident_id FROM job j JOIN incident i ON i.id=j.incident_id "
-                f"WHERE j.status='queued' AND {CLAIMABLE} "
+                f"WHERE j.status='queued' AND ({CLAIMABLE} OR {MODEL_RESUME}) "
                 f"AND (SELECT count(*) FROM job r JOIN incident ri ON ri.id=r.incident_id WHERE r.status='running' "
                 f"     AND ri.organization IS NOT DISTINCT FROM i.organization) < %s "
                 f"ORDER BY i.verified_priority NULLS LAST, (i.state='Paused') DESC, j.id "
-                f"LIMIT 1 FOR UPDATE OF j SKIP LOCKED", (ORG_CAP,)).fetchone()
+                f"LIMIT 1 FOR UPDATE OF j SKIP LOCKED", (self.resume_delay, ORG_CAP)).fetchone()
             if not row:
                 return None
             conn.execute("UPDATE job SET status='running', holder=%s, heartbeat_at=now() WHERE id=%s", (self.id, row[0]))
@@ -261,6 +268,10 @@ class Worker:
                         return
             except LeaseLost:
                 raise
+            except Paused:  # call_model already paused the incident and notified; release the job, no checkpoint
+                with conn.transaction():
+                    self._finish(conn, job_id, "queued", requeue=True)
+                return
             except IllegalTransition as e:
                 cur = conn.execute("SELECT state FROM incident WHERE id=%s", (iid,)).fetchone()[0]
                 if cur != state:  # cancelled/stopped mid-stage: not a failure
