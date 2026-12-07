@@ -514,3 +514,150 @@ def test_first_runner_to_checkpoint_yields_only_to_strictly_higher(db, dsn):
     assert val(db, "SELECT status FROM job WHERE incident_id=%s", a) == "running"
     assert db.execute("SELECT state, paused_reason FROM incident WHERE id=%s", (b,)).fetchone() == ("Paused", "capacity")
     assert claim_as_new_worker(dsn)[1] == seen["p2"]
+
+
+# ---- T08b: a model pause (call_model paused the incident, raised Paused) requeues the job ----
+def model_stage(dsn, steps, log, tools="none"):
+    """Handler that runs the real call_model with FakeModel; it Pauses the incident itself, like production."""
+    from aisre.model import FakeModel, call_model
+    fake = FakeModel(steps)
+
+    def h(ctx):
+        log.append((ctx.incident_id, ctx.stage))
+        call_model(ctx.conn, ctx.incident_id, ctx.stage, "p", tools_policy=tools, backend=fake, sleep=lambda s: None)
+        return {"summary": ctx.stage}
+    return h
+
+
+def paused_once(db, dsn, steps, spent=0):
+    """First stage ok, second stage hits a model pause. Returns (incident, log, handlers)."""
+    from aisre.model import ModelTimeout  # noqa: F401
+    i = new_incident(db)
+    log = []
+    if spent:  # tokens already used, so the next call_model gate trips the cap
+        db.execute("INSERT INTO model_call (incident_id, stage, tokens, attempts, outcome) VALUES (%s,'x',%s,1,'ok')", (i, spent))
+    ok = recorder(log)
+    handlers = {"gather evidence": ok["gather evidence"],
+                "hypotheses and priority": model_stage(dsn, steps, log)}
+    assert make_worker(dsn, handlers, resume_delay=300).step() == "worked"
+    return i, log, handlers
+
+
+def test_model_pause_requeues_without_failing(db, dsn):
+    from aisre.model import ModelTimeout
+    i, log, _ = paused_once(db, dsn, [ModelTimeout(), ModelTimeout()])
+    assert val(db, "SELECT status FROM job WHERE incident_id=%s", i) == "queued"
+    assert val(db, "SELECT holder FROM job WHERE incident_id=%s", i) is None
+    assert db.execute("SELECT state, paused_from, paused_reason FROM incident WHERE id=%s", (i,)).fetchone() == (
+        "Paused", "Investigating", "model timeout")
+    assert db.execute("SELECT stage FROM checkpoint WHERE incident_id=%s", (i,)).fetchall() == [("gather evidence",)]
+    assert val(db, "SELECT count(*) FROM timeline_entry WHERE incident_id=%s AND status='failed'", i) == 0
+    assert db.execute("SELECT kind FROM notification WHERE incident_id=%s ORDER BY id", (i,)).fetchall() == [
+        ("received",), ("paused",)]  # nothing added by the worker
+
+
+@pytest.mark.parametrize("reason", ["model login required", "model timeout", "usage limit reached",
+                                    "model provider unavailable"])
+def test_model_pause_resumes_after_delay_from_last_checkpoint(db, dsn, reason):
+    from aisre.model import ModelTimeout
+    i, log, handlers = paused_once(db, dsn, [ModelTimeout(), ModelTimeout()])
+    db.execute("UPDATE incident SET paused_reason=%s WHERE id=%s", (reason, i))
+    handlers["hypotheses and priority"] = model_stage(dsn, ["fine"], log)
+    w = make_worker(dsn, handlers, resume_delay=300)
+    assert w.step() == "idle"  # too early
+    db.execute("UPDATE job SET heartbeat_at = now() - interval '301 seconds'")
+    assert w.step() == "worked"
+    assert [x[1] for x in log] == ["gather evidence", "hypotheses and priority", "hypotheses and priority"]  # stage 1 not repeated
+    assert val(db, "SELECT state FROM incident WHERE id=%s", i) == "AwaitingPriority"
+    assert val(db, "SELECT status FROM job WHERE incident_id=%s", i) == "done"
+    assert val(db, "SELECT count(*) FROM checkpoint WHERE incident_id=%s", i) == 2
+
+
+def test_token_cap_pause_never_resumed(db, dsn, monkeypatch):
+    monkeypatch.setenv("AISRE_TOKEN_CAP", "10")
+    i, log, handlers = paused_once(db, dsn, [("again", 1)], spent=50)
+    assert val(db, "SELECT paused_reason FROM incident WHERE id=%s", i) == "token cap reached"
+    db.execute("UPDATE job SET heartbeat_at = now() - interval '1 day'")
+    assert make_worker(dsn, handlers, resume_delay=0).step() == "idle"
+    assert val(db, "SELECT status FROM job WHERE incident_id=%s", i) == "queued"
+
+
+def test_capacity_pause_still_resumes_immediately(db, dsn):
+    i = new_incident(db, state="Paused")
+    db.execute("UPDATE incident SET paused_from='Investigating', paused_reason='capacity' WHERE id=%s", (i,))
+    assert make_worker(dsn, recorder([]), resume_delay=300).step() == "worked"
+    assert val(db, "SELECT state FROM incident WHERE id=%s", i) == "AwaitingPriority"
+
+
+def test_cancel_while_model_paused_closes_job(db, dsn):
+    from aisre.model import ModelTimeout
+    i, _, handlers = paused_once(db, dsn, [ModelTimeout(), ModelTimeout()])
+    db.execute("UPDATE incident SET state='Cancelled' WHERE id=%s", (i,))
+    assert make_worker(dsn, handlers).step() == "idle"
+    assert val(db, "SELECT status FROM job WHERE incident_id=%s", i) == "done"
+
+
+def test_transient_reasons_match_model_source():
+    import pathlib
+    import aisre.model
+    from aisre.worker import TRANSIENT_REASONS
+    src = pathlib.Path(aisre.model.__file__).read_text(encoding="utf-8")
+    for r in (*TRANSIENT_REASONS, "token cap reached"):
+        assert f'"{r}"' in src, r
+
+
+@pytest.mark.parametrize("reason", [None, "token cap reached", "something new"])
+def test_unknown_or_null_reason_never_resumes(db, dsn, reason):
+    i = new_incident(db, state="Paused")
+    db.execute("UPDATE incident SET paused_from='Investigating', paused_reason=%s WHERE id=%s", (reason, i))
+    db.execute("UPDATE job SET heartbeat_at = now() - interval '1 day'")
+    assert make_worker(dsn, recorder([]), resume_delay=0).step() == "idle"
+
+
+def test_paused_raised_without_pausing_incident_is_paused_by_worker(db, dsn):
+    from aisre.model import Paused
+    i = new_incident(db)
+
+    def lazy(ctx):
+        raise Paused("model timeout")
+
+    ok = recorder([])
+    make_worker(dsn, {"gather evidence": ok["gather evidence"], "hypotheses and priority": lazy}).step()
+    assert db.execute("SELECT state, paused_from, paused_reason FROM incident WHERE id=%s", (i,)).fetchone() == (
+        "Paused", "Investigating", "model timeout")
+    assert val(db, "SELECT status FROM job WHERE incident_id=%s", i) == "queued"
+    assert val(db, "SELECT count(*) FROM notification WHERE incident_id=%s AND kind='paused'", i) == 1
+
+
+def test_paused_raised_on_cancelled_incident_closes_job(db, dsn):
+    from aisre.model import Paused
+    i = new_incident(db)
+
+    def cancel_then_raise(ctx):
+        db.execute("UPDATE incident SET state='Cancelled' WHERE id=%s", (i,))
+        raise Paused("model timeout")
+
+    ok = recorder([])
+    make_worker(dsn, {"gather evidence": ok["gather evidence"], "hypotheses and priority": cancel_then_raise}).step()
+    assert val(db, "SELECT status FROM job WHERE incident_id=%s", i) == "done"
+    assert val(db, "SELECT state FROM incident WHERE id=%s", i) == "Cancelled"
+
+
+def test_model_pause_in_fixing_round_two_resumes_in_round_two(db, dsn):
+    from aisre.model import ModelTimeout
+    i = new_incident(db, priority="P2", state="Fixing")
+    log = []
+    hs = recorder(log, ("reproduce", "write fix", "test", "rework"))
+    make_worker(dsn, hs).step()
+    db.execute("UPDATE incident SET state='Fixing' WHERE id=%s", (i,))  # changes requested: round 2 = rework, test
+    db.execute("INSERT INTO job (incident_id) VALUES (%s)", (i,))
+    hs2 = dict(hs)
+    hs2["test"] = model_stage(dsn, [ModelTimeout(), ModelTimeout(), "ok"], log)
+    make_worker(dsn, hs2).step()
+    assert val(db, "SELECT paused_reason FROM incident WHERE id=%s", i) == "model timeout"
+    db.execute("UPDATE job SET heartbeat_at = now() - interval '301 seconds' WHERE status='queued'")
+    n = len(log)
+    make_worker(dsn, hs2).step()
+    assert [s for _, s in log[n:]] == ["test"]  # rework not repeated, still round 2
+    assert val(db, "SELECT state FROM incident WHERE id=%s", i) == "AwaitingApproval"
+    assert db.execute("SELECT round FROM checkpoint WHERE incident_id=%s AND stage='test' ORDER BY id", (i,)).fetchall() == [(1,), (2,)]
