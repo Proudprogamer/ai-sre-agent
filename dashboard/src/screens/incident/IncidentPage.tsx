@@ -37,7 +37,7 @@ function StageTracker({ state, stage }: { state: string; stage: string | null })
 function Tokens({ measures }: { measures: IncidentData["measures"] }) {
   const used = measures?.model_calls?.tokens ?? 0;
   const cap = measures?.token_cap;
-  const runs = Object.entries(measures?.model_calls?.by_stage ?? {}).map(([stage, v]) => ({ id: stage, label: stage, tokens: v.tokens }));
+  const stages = Object.entries(measures?.model_calls?.by_stage ?? {});
   return (
     <section className="inc-card" aria-label="Tokens">
       <div className="inc-between">
@@ -48,7 +48,12 @@ function Tokens({ measures }: { measures: IncidentData["measures"] }) {
         <strong style={{ fontSize: 24 }}>{kTokens(used)}</strong><span className="inc-dim">used{cap ? ` of ${kTokens(cap)}` : ""}</span>
         {cap && used >= 0.8 * cap && <Badge tone="warning">{used >= cap ? "At the cap" : "80% of the cap"}</Badge>}
       </div>
-      <TokenBudget title="Tokens by stage" runs={runs} limit={cap ?? 0} />
+      {cap ? <TokenBudget title="Incident total" runs={[{ id: "total", label: "Incident total", tokens: used }]} limit={cap} /> : null}
+      {stages.length > 0 && (
+        <ul className="inc-quiet" aria-label="Tokens by stage">
+          {stages.map(([s, v]) => <li key={s}>{s}: {kTokens(v.tokens)}</li>)}
+        </ul>
+      )}
     </section>
   );
 }

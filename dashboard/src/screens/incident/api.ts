@@ -20,7 +20,7 @@ export type Attempt = {
 export type HypTest = { id: number; hypothesis_id: number; branch: string | null; stop_reason: string | null; attempts: Attempt[] };
 export type ModelCall = { id: number; stage: string; tokens: number; duration_ms: number | null; attempts: number; outcome: string | null };
 export type TimelineEntry = {
-  id: number; at: string; actor: string; action: string; input_summary: string | null; output_summary: string | null;
+  source?: "timeline" | "decision"; at: string; actor: string; action: string; input_summary: string | null; output_summary: string | null;
   evidence_links: unknown[]; stage: string | null; reason: string | null; status: string;
 };
 export type Measures = { token_cap?: number; model_calls?: { tokens?: number; by_stage?: Record<string, { tokens: number }> } } | null;
@@ -45,14 +45,23 @@ const post = (path: string, body: unknown) =>
 
 export async function loadIncident(id: number): Promise<IncidentData> {
   const p = `/incidents/${id}`;
-  const soft = <T,>(path: string, empty: T) => call<T>(p + path).catch(() => empty);
-  const [incident, evidence, deploys, hypotheses, tests, calls, timeline, measures, checkpoint] = await Promise.all([
+  // Only /checkpoint may be absent (404: no pending checkpoint, or T11 not deployed). Every other failure rejects so
+  // usePoll keeps the last good data and shows the error.
+  const checkpoint = async (): Promise<Checkpoint> => {
+    const res = await fetch(`${BASE}${p}/checkpoint`);
+    if (res.status === 404) return null;
+    const body = await res.json().catch(() => ({}));
+    if (!res.ok) throw new ApiError(body.error ?? `request failed (${res.status})`, body.field);
+    return body as Checkpoint;
+  };
+  // The Timeline view is built from the export, so it always matches the download (decision rows included).
+  const [incident, evidence, deploys, hypotheses, tests, calls, exported, measures, cp] = await Promise.all([
     call<IncidentData["incident"]>(p),
-    soft<Evidence[]>("/evidence", []), soft<Evidence[]>("/deploys", []), soft<Hypothesis[]>("/hypotheses", []),
-    soft<HypTest[]>("/attempts", []), soft<ModelCall[]>("/model-calls", []), soft<TimelineEntry[]>("/timeline", []),
-    soft<Measures>("/measures", null), soft<Checkpoint>("/checkpoint", null),
+    call<Evidence[]>(p + "/evidence"), call<Evidence[]>(p + "/deploys"), call<Hypothesis[]>(p + "/hypotheses"),
+    call<HypTest[]>(p + "/attempts"), call<ModelCall[]>(p + "/model-calls"), call<{ entries: TimelineEntry[] }>(p + "/timeline/export"),
+    call<Measures>(p + "/measures"), checkpoint(),
   ]);
-  return { incident, evidence, deploys, hypotheses, tests, calls, timeline, measures, checkpoint };
+  return { incident, evidence, deploys, hypotheses, tests, calls, timeline: exported.entries ?? [], measures, checkpoint: cp };
 }
 
 export const cancelIncident = (id: number, b: { person: string; reason: string; keep_branch: boolean }) => post(`/incidents/${id}/cancel`, b);

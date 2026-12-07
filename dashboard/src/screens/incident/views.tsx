@@ -2,7 +2,7 @@ import { Badge, type BadgeTone } from "../../components/ui/badge";
 import { Button } from "../../components/ui/button";
 import type { Attempt, Evidence, HypTest, Hypothesis, IncidentData, ModelCall, TimelineEntry } from "./api";
 import { CodeBlock } from "./code-block";
-import { clock, duration, kTokens, linkOf, parseDeploys, parseDiff, safeUrl, short } from "./model";
+import { clock, duration, isSha, kTokens, linkOf, parseDeploys, parseDiff, safeUrl, short } from "./model";
 
 // Everything below renders untrusted text (diffs, logs, model output) as React text. No raw HTML anywhere.
 
@@ -56,10 +56,11 @@ export function CommitView({ deploys, evidence }: Pick<IncidentData, "deploys" |
   const list = parseDeploys(deploys[0]?.body ?? null);
   const gd = evidence.find((e) => e.source === "github_diff");
   const diff = parseDiff(gd?.body ?? null);
-  const same = (a: string, b?: string) => !!b && !!a && (a.startsWith(b) || b.startsWith(a));
-  const GOOD = ["live", "deactivated"];
+  // Mark by position, as the platform's derive_shas does: the newest deploy is Failing, the first later live or
+  // deactivated deploy with a commit is Last good, even when both share a sha (a config-only regression).
+  const goodIdx = list.findIndex((d, i) => i > 0 && ["live", "deactivated"].includes(d.status) && d.sha);
   const failing = diff.head ?? list[0]?.sha;
-  const good = diff.base ?? list.slice(1).find((d) => GOOD.includes(d.status) && d.sha)?.sha;
+  const good = diff.base ?? list[goodIdx]?.sha;
   const repo = /^(https:\/\/github\.com\/[^/]+\/[^/]+)\/compare\//.exec(gd?.link ?? "")?.[1];
   const add = diff.files.reduce((n, f) => n + (f.additions ?? 0), 0);
   const del = diff.files.reduce((n, f) => n + (f.deletions ?? 0), 0);
@@ -68,15 +69,15 @@ export function CommitView({ deploys, evidence }: Pick<IncidentData, "deploys" |
       <div className="inc-card" style={{ flex: "1 1 360px" }}>
         <strong>Render deploys</strong>
         {list.length === 0 && <Empty>No deploys recorded.</Empty>}
-        {list.map((d) => {
-          const tag = same(d.sha, failing) ? "Failing" : same(d.sha, good) ? "Last good" : "Older";
+        {list.map((d, i) => {
+          const tag = i === 0 ? "Failing" : i === goodIdx ? "Last good" : "Older";
           return (
-            <div key={d.id} className="inc-row" data-testid={`deploy-${d.sha}`}>
+            <div key={d.id} className="inc-row" data-testid={`deploy-${d.id}`}>
               <span>{d.msg}</span><span className="inc-chip">{short(d.sha)}</span>
               <Badge tone={tag === "Failing" ? "danger" : tag === "Last good" ? "success" : "neutral"}>{tag}</Badge>
               <span className="inc-dim">{d.created ? clock(d.created) : ""}</span>
               {deploys[0]?.link && <Ext href={deploys[0].link}>Render</Ext>}
-              {repo && d.sha && <Ext href={`${repo}/commit/${d.sha}`}>Commit</Ext>}
+              {repo && isSha(d.sha) && <Ext href={`${repo}/commit/${d.sha}`}>Commit</Ext>}
             </div>
           );
         })}
@@ -89,7 +90,8 @@ export function CommitView({ deploys, evidence }: Pick<IncidentData, "deploys" |
         {gd?.link && <Ext href={gd.link}>Open diff on GitHub</Ext>}
         {gd?.missing && <p className="inc-alert">GitHub diff missing{gd.missing_reason ? `: ${gd.missing_reason}` : ""}</p>}
         {!gd && <Empty>No diff yet.</Empty>}
-        {gd && !gd.missing && diff.files.length === 0 && <CodeBlock code={gd.body ?? ""} wrap />}
+        {diff.truncated && <p className="inc-alert">Diff truncated, open on GitHub{gd?.link ? "" : " (no link recorded)"}.</p>}
+        {gd && !gd.missing && !diff.truncated && diff.files.length === 0 && <CodeBlock code={gd.body ?? ""} wrap />}
         {diff.files.map((f) => (
           <div key={f.filename} className="inc-in">
             <div className="inc-between"><span>{f.filename}</span><span className="inc-mono"><span className="inc-ok">+{f.additions ?? 0}</span> <span className="inc-bad">−{f.deletions ?? 0}</span></span></div>
@@ -225,13 +227,13 @@ export function TimelineView({ timeline, evidence, onExport, exportError }: Pick
       {exportError && <p className="inc-bad" role="alert">Export failed: {exportError}</p>}
       {timeline.length === 0 && <Empty>No entries yet.</Empty>}
       <ol className="inc-tl">
-        {timeline.map((t: TimelineEntry) => (
-          <li key={t.id}>
-            <span>{t.action}</span><span className="inc-dim">· {t.actor}{t.stage ? ` · ${t.stage}` : ""}</span>
+        {timeline.map((t: TimelineEntry, n) => (
+          <li key={n}>
+            <span>{t.action}</span><span className="inc-dim">· {t.source === "decision" ? "decision by " : ""}{t.actor}{t.stage ? ` · ${t.stage}` : ""}</span>
             <Badge tone={TL_TONE(t.status)}>{t.status}</Badge>
             <span className="inc-mono inc-dim">{clock(t.at)}</span>
             {t.reason && <span className="inc-quiet">Reason: {t.reason}</span>}
-            {(t.evidence_links ?? []).map((l, i) => { const x = linkOf(l, evidence); return x ? <a key={i} href={x.href} target="_blank" rel="noreferrer noopener">{x.label}</a> : null; })}
+            {(Array.isArray(t.evidence_links) ? t.evidence_links : []).map((l, i) => { const x = linkOf(l, evidence); return x ? <Ext key={i} href={x.href}>{x.label}</Ext> : null; })}
           </li>
         ))}
       </ol>

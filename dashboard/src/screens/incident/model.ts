@@ -16,12 +16,13 @@ export function stageIndex(state: string, stage: string | null) {
 export const CANCELLABLE = (state: string) => !["FixApproved", "FixRejected", "Recovered", "Cancelled", "Stopped"].includes(state);
 export const RECOVERABLE = (state: string) => ["FixApproved", "FixRejected", "Inconclusive"].includes(state);
 
-/** Only http(s) URLs become links; anything else (javascript:, data:, ...) is shown as text. */
+/** Only http(s) URLs on the allow-listed hosts become links; anything else is shown as text. */
+export const HOSTS = ["dashboard.render.com", "github.com"];
 export function safeUrl(u: unknown): string | null {
   if (typeof u !== "string") return null;
   try {
     const x = new URL(u);
-    return x.protocol === "http:" || x.protocol === "https:" ? x.href : null;
+    return (x.protocol === "http:" || x.protocol === "https:") && HOSTS.includes(x.hostname) ? x.href : null;
   } catch {
     return null;
   }
@@ -38,16 +39,20 @@ export function parseDeploys(body: string | null): Deploy[] {
 }
 
 export type DiffFile = { filename: string; status?: string; additions?: number; deletions?: number; patch?: string };
-export type GitDiff = { base?: string; head?: string; ahead_by?: number; files: DiffFile[] };
-/** The github_diff evidence body is JSON {base, head, files}; a non-JSON body (e.g. "same commit ...") has no files. */
+export type GitDiff = { base?: string; head?: string; ahead_by?: number; files: DiffFile[]; truncated?: boolean };
+/** The github_diff evidence body is JSON {base, head, files}; plain text (e.g. "same commit ...") has no files.
+ *  JSON cut off at the 30000-char cap does not parse: flag it and pull base and head out by regex. */
 export function parseDiff(body: string | null): GitDiff {
   try {
     const j = JSON.parse(body ?? "");
     return { base: j.base, head: j.head, ahead_by: j.ahead_by, files: Array.isArray(j.files) ? j.files : [] };
   } catch {
-    return { files: [] };
+    if (!/^\s*\{/.test(body ?? "")) return { files: [] };
+    const pick = (k: string) => new RegExp(`"${k}"\\s*:\\s*"([0-9a-f]{7,40})"`).exec(body ?? "")?.[1];
+    return { base: pick("base"), head: pick("head"), files: [], truncated: true };
   }
 }
+export const isSha = (s: unknown): s is string => typeof s === "string" && /^[0-9a-f]{7,40}$/.test(s);
 
 export const short = (sha?: string | null) => (sha ? sha.slice(0, 7) : "");
 export const kTokens = (n: number) => (n < 1000 ? String(n) : `${(n / 1000).toFixed(n < 10000 ? 1 : 0)}k`);
@@ -58,10 +63,9 @@ export function duration(ms: number | null) {
 }
 export const clock = (iso: string) => new Date(iso).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
 
-/** Resolve a timeline evidence link entry: an http(s) string, {url|link}, or an evidence id. */
-export function linkOf(l: unknown, evidence: Evidence[]): { href: string; label: string } | null {
-  const raw = typeof l === "number" ? evidence.find((e) => e.id === l)?.link
-    : typeof l === "object" && l ? ((l as Record<string, unknown>).url ?? (l as Record<string, unknown>).link) : l;
-  const href = safeUrl(raw);
-  return href ? { href, label: typeof l === "number" ? `evidence ${l}` : href } : null;
+/** A timeline evidence link is stored as an http(s) URL or an evidence id; anything else is not shown. */
+export function linkOf(l: unknown, evidence: Evidence[]): { href: string | null; label: string } | null {
+  if (typeof l === "number") return { href: safeUrl(evidence.find((e) => e.id === l)?.link), label: `evidence ${l}` };
+  const href = safeUrl(l);
+  return href ? { href, label: href } : null;
 }

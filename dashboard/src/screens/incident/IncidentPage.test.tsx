@@ -47,15 +47,16 @@ const data = () => ({
     { id: 2, stage: "write fix", tokens: 12600, duration_ms: 108000, attempts: 1, outcome: "schema error" },
   ],
   timeline: [
-    { id: 1, at: "2026-12-07T17:22:00Z", actor: "platform", action: "acknowledge", input_summary: null, output_summary: null, evidence_links: [], stage: "acknowledge", reason: null, status: "ok" },
-    { id: 2, at: "2026-12-07T17:23:00Z", actor: "platform", action: "evidence gathered", input_summary: null, output_summary: null,
-      evidence_links: ["https://github.com/acme/app/compare/a...b", "javascript:alert(1)", 1], stage: "gather evidence", reason: "partial: metrics", status: "partial" },
-    { id: 3, at: "2026-12-07T17:24:00Z", actor: "model", action: `note ${XSS}`, input_summary: null, output_summary: null, evidence_links: [], stage: "test", reason: null, status: "failed" },
+    { source: "timeline", at: "2026-12-07T17:22:00Z", actor: "platform", action: "acknowledge", input_summary: null, output_summary: null, evidence_links: [], stage: "acknowledge", reason: null, status: "ok" },
+    { source: "timeline", at: "2026-12-07T17:23:00Z", actor: "platform", action: "evidence gathered", input_summary: null, output_summary: null,
+      evidence_links: ["https://github.com/acme/app/compare/a...b", "https://evil.example/x", "javascript:alert(1)", 1], stage: "gather evidence", reason: "partial: metrics", status: "partial" },
+    { source: "timeline", at: "2026-12-07T17:24:00Z", actor: "model", action: `note ${XSS}`, input_summary: null, output_summary: null, evidence_links: [], stage: "test", reason: null, status: "failed" },
   ],
 });
 
 let d: ReturnType<typeof data>;
 let calls: { url: string; method: string; body?: any }[];
+let failPath: string | null;
 let postReply: { status: number; body: unknown };
 const json = (status: number, body: unknown) => Promise.resolve(new Response(JSON.stringify(body), { status }));
 
@@ -63,11 +64,13 @@ beforeEach(() => {
   d = data();
   calls = [];
   postReply = { status: 200, body: { ok: true } };
+  failPath = null;
   (window as any).__pwned = undefined;
   vi.stubGlobal("fetch", (url: string, init: RequestInit = {}) => {
     const method = init.method ?? "GET";
     calls.push({ url, method, body: init.body ? JSON.parse(init.body as string) : undefined });
     if (method === "POST") return json(postReply.status, postReply.body);
+    if (failPath && url.endsWith(failPath)) return json(500, { error: "internal error" });
     const m = url.match(/^\/api\/incidents\/7(\/.*)?$/);
     if (!m) return json(404, { error: "not found" });
     switch (m[1]) {
@@ -77,7 +80,6 @@ beforeEach(() => {
       case "/hypotheses": return json(200, d.hypotheses);
       case "/attempts": return json(200, d.tests);
       case "/model-calls": return json(200, d.calls);
-      case "/timeline": return json(200, d.timeline);
       case "/measures": return json(200, d.measures);
       case "/checkpoint": return d.checkpoint ? json(200, d.checkpoint) : json(404, { error: "not found" });
       case "/timeline/export": return json(200, { incident_id: 7, entries: d.timeline });
@@ -107,8 +109,10 @@ describe("header (FR-22)", () => {
     expect(stages.getByText("reproduce").getAttribute("aria-current")).toBeNull();
     expect(stages.getByRole("progressbar").getAttribute("aria-valuenow")).toBe("10");
     const tokens = within(screen.getByLabelText("Tokens"));
-    expect(tokens.getByText("61k")).toBeTruthy();
+    expect(tokens.getAllByText("61k").length).toBeGreaterThan(0);
     expect(tokens.getByText("used of 120k")).toBeTruthy();
+    expect(tokens.getByText("hypotheses and priority: 25k")).toBeTruthy();
+    expect(tokens.getByText("write fix: 27k")).toBeTruthy();
     expect(screen.queryByText(/^Paused:/)).toBeNull();
   });
 
@@ -167,16 +171,43 @@ describe("cancel (FR-15)", () => {
 describe("commit view (FR-23)", () => {
   it("marks the failing and last good deploys with SHA, time and links, and shows the diff", async () => {
     await open("Commit");
-    const failing = screen.getByTestId("deploy-a82f6c3aaaa");
+    const failing = screen.getByTestId("deploy-d3");
     expect(within(failing).getByText("Failing")).toBeTruthy();
     expect(within(failing).getByText("a82f6c3")).toBeTruthy();
     expect(within(failing).getByRole("link", { name: "Render" }).getAttribute("href")).toBe("https://dashboard.render.com/web/srv/events");
     expect(within(failing).getByRole("link", { name: "Commit" }).getAttribute("href")).toBe("https://github.com/acme/app/commit/a82f6c3aaaa");
-    expect(within(screen.getByTestId("deploy-4e1d07bbbbb")).getByText("Last good")).toBeTruthy();
-    expect(within(screen.getByTestId("deploy-c09b5e2cccc")).getByText("Older")).toBeTruthy();
+    expect(within(screen.getByTestId("deploy-d2")).getByText("Last good")).toBeTruthy();
+    expect(within(screen.getByTestId("deploy-d1")).getByText("Older")).toBeTruthy();
     expect(screen.getByRole("link", { name: "Open diff on GitHub" }).getAttribute("href")).toBe("https://github.com/acme/app/compare/4e1d07bbbbb...a82f6c3aaaa");
     expect(screen.getByText("app/payments.py")).toBeTruthy();
     expect(screen.getByText(/gateway = os.environ\["X"\]/, { selector: "span.add" })).toBeTruthy();
+  });
+});
+
+describe("commit view edge cases", () => {
+  it("marks Last good by position when both deploys share a sha (config-only regression)", async () => {
+    const dep = d.evidence.find((e) => e.source === "render_deploys")!;
+    dep.body = "d3 status=live trigger=api commit=a82f6c3aaaa msg='Change env' created=2026-12-07T17:12:00Z started=x finished=y\n" +
+      "d2 status=live trigger=api commit=a82f6c3aaaa msg='Initial' created=2026-12-07T16:40:00Z started=x finished=y";
+    d.evidence.find((e) => e.source === "github_diff")!.body = "same commit a82f6c3aaaa on both deploys; the change between them is not in git (trigger: api)";
+    await open("Commit");
+    expect(within(screen.getByTestId("deploy-d3")).getByText("Failing")).toBeTruthy();
+    expect(within(screen.getByTestId("deploy-d2")).getByText("Last good")).toBeTruthy();
+  });
+
+  it("says the diff is truncated and links to GitHub when the JSON is cut off", async () => {
+    d.evidence.find((e) => e.source === "github_diff")!.body = '{"base": "4e1d07bbbbb", "head": "a82f6c3aaaa", "ahead_by": 1, "files": [{"filename": "app/pay';
+    await open("Commit");
+    expect(screen.getByText(/Diff truncated, open on GitHub/)).toBeTruthy();
+    expect(screen.getByRole("link", { name: "Open diff on GitHub" }).getAttribute("href")).toContain("/compare/4e1d07bbbbb...a82f6c3aaaa");
+    expect(screen.getByText("4e1d07b → a82f6c3")).toBeTruthy();
+  });
+
+  it("builds a commit link only for a valid sha", async () => {
+    const dep = d.evidence.find((e) => e.source === "render_deploys")!;
+    dep.body = dep.body!.replace("commit=a82f6c3aaaa", "commit=../../evil");
+    await open("Commit");
+    expect(within(screen.getByTestId("deploy-d3")).queryByRole("link", { name: "Commit" })).toBeNull();
   });
 });
 
@@ -249,6 +280,8 @@ describe("timeline (FR-27)", () => {
     expect(items[1].textContent).toContain("platform · gather evidence");
     expect(items[1].textContent).toContain("partial");
     expect(within(items[1]).getAllByRole("link").map((a) => a.getAttribute("href"))).toEqual(["https://github.com/acme/app/compare/a...b", "https://dashboard.render.com/web/srv/logs"]);
+    expect(items[1].textContent).not.toContain("evil.example");
+    expect(items[1].textContent).not.toContain("javascript:");
   });
 
   it("exports GET /timeline/export as a JSON download", async () => {
@@ -283,36 +316,57 @@ describe("timeline (FR-27)", () => {
 });
 
 describe("polling (AC-19)", () => {
+  it("builds the Timeline from the export, decision rows included", async () => {
+    d.timeline.push({ source: "decision", at: "2026-12-07T17:40:00Z", actor: "Siddharth", action: "approve", input_summary: null, output_summary: null, evidence_links: [], stage: "checkpoint 2", reason: "looks right", status: "decided" });
+    await open("Timeline");
+    const row = screen.getByText("approve").closest("li")!;
+    expect(row.textContent).toContain("decision by Siddharth");
+    expect(row.textContent).toContain("decided");
+    expect(row.textContent).toContain("looks right");
+    expect(calls.some((c) => c.url === "/api/incidents/7/timeline")).toBe(false);
+  });
+
+  it("keeps the last good data and shows an error when one sub-request fails", async () => {
+    await open("Hypotheses", 40);
+    await screen.findByText(/Deploy removed the default/);
+    failPath = "/hypotheses";
+    await screen.findByText(/Cannot reach the API/);
+    expect(screen.getByText(/Deploy removed the default/)).toBeTruthy();
+    expect(screen.getByText("checkout returns errors")).toBeTruthy();
+  });
+
   it("updates the header and views without a reload", async () => {
     await open("Timeline", 40);
     expect(screen.queryByText("Fix approved")).toBeNull();
     d.incident.state = "FixApproved";
-    d.timeline.push({ id: 9, at: "2026-12-07T17:50:00Z", actor: "you", action: "approved the Fix", input_summary: null, output_summary: null, evidence_links: [], stage: "checkpoint 2", reason: null, status: "ok" });
+    d.timeline.push({ source: "timeline", at: "2026-12-07T17:50:00Z", actor: "you", action: "approved the Fix", input_summary: null, output_summary: null, evidence_links: [], stage: "checkpoint 2", reason: null, status: "ok" });
     d.measures.model_calls.tokens = 70000;
     await screen.findByText("approved the Fix");
     expect((await screen.findAllByText("Fix approved")).length).toBeGreaterThan(0);
     expect(screen.getByRole("button", { name: "Mark recovered" })).toBeTruthy();
-    expect(screen.getByText("70k")).toBeTruthy();
+    expect(screen.getAllByText("70k").length).toBeGreaterThan(0);
   });
 });
 
 describe("untrusted text", () => {
-  it("renders <script> in diffs, logs, model text and timeline as text, never as markup", async () => {
-    for (const v of ["Evidence", "Commit", "Attempts", "Timeline"]) {
-      await open(v);
-      cleanup();
-    }
-    await open("Commit");
-    expect(screen.getByText(`+${XSS}`)).toBeTruthy();
-    expect(document.querySelector("script:not([src])")).toBeNull();
-    expect((window as any).__pwned).toBeUndefined();
-    fireEvent.click(screen.getByRole("tab", { name: "Timeline" }));
-    expect(screen.getByText(`note ${XSS}`)).toBeTruthy();
+  it.each([
+    ["Evidence", `KeyError ${XSS}`],
+    ["Commit", `+${XSS}`],
+    ["Attempts", `+ first\n${XSS}`],
+    ["Timeline", `note ${XSS}`],
+  ])("shows <script> in the %s view as literal text and creates no script element", async (view, text) => {
+    await open(view);
+    const hits = screen.getAllByText((_, el) => !!el && el.children.length === 0 && (el.textContent ?? "").includes("<script>window.__pwned = 1</script>"));
+    expect(hits.length).toBeGreaterThan(0);
+    expect(text).toContain("<script>");
+    expect(document.querySelector("script")).toBeNull();
     expect(document.body.innerHTML).not.toContain("<script>");
+    expect((window as any).__pwned).toBeUndefined();
   });
 
   it("never links a non-http(s) URL", async () => {
     d.evidence[0].link = "javascript:alert(1)";
+    d.evidence[1].link = "https://evil.example/x";
     await open("Hypotheses");
     expect(screen.getAllByText("evidence 1").every((e) => e.tagName !== "A")).toBe(true);
     expect(document.querySelector('a[href^="javascript:"]')).toBeNull();
