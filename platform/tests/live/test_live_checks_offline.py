@@ -58,3 +58,21 @@ def test_not_recorded_is_a_failure():
     assert run_id({"A": 7}, "A") == 7
     with pytest.raises(pytest.fail.Exception, match="Incident A not recorded in runs.json"):
         run_id({"A": None}, "A")
+
+
+@pytest.mark.parametrize("table", ["checkpoint", "model_call"])
+def test_no_sandbox_rows_before_checkpoint_1(db, table):
+    i = run(db, FULL)  # checkpoint 1 decided at minute 5
+    ins = lambda minute, rnd: db.execute(  # noqa: E731
+        f"INSERT INTO {table} (incident_id, stage, {'round,' if table == 'checkpoint' else ''} created_at) VALUES (%s,'reproduce'," + ("%s," if table == 'checkpoint' else "") +
+        "'2026-01-01'::timestamptz + %s * interval '1 min')", (i, *((rnd,) if table == 'checkpoint' else ()), minute))
+    ins(6, 1)
+    check_fr01(db, i)
+    ins(2, 2)
+    with pytest.raises(AssertionError, match=f"every {table} row"):
+        check_fr01(db, i)
+
+
+def test_distinct_ids():
+    with pytest.raises(AssertionError, match="distinct"):
+        run_id({"A": 3, "B": 3, "C": None}, "B")

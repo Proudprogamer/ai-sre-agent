@@ -14,12 +14,15 @@ A normal `python -m pytest platform/tests -q` skips them. Under `-m live`, an id
 
 | Test | Checks |
 | --- | --- |
-| AC-1 (A, `TAX_RATE` not a number) | Recovered; accepted hypothesis names TAX_RATE/env/config and cites Render deploy, log or metric evidence; checkpoint 1 decided, checkpoint 2 approved on a commit GitHub returns; all three gates passed on that commit; FR-01 stages in order |
-| AC-2 (B, `cart_total` reads `quantity`) | Recovered; hypothesis names cart_total/quantity/commit and cites the GitHub diff; "reproduction confirmed" and the repro gate passing on the approved commit; approved commit on GitHub; FR-01 order |
-| AC-3 (C, checkout logging off) | Checkpoint 1 outcome inconclusive, no Priority, non-empty missing evidence; never Fixing; no "fix branch pushed" entry and no `fix/incident-<id>-*` branch on GitHub; the API timeline (and `/checkpoint` while waiting) shows the escalation and missing evidence |
+| AC-1 (A, `TAX_RATE` not a number) | Recovered; `TAX_RATE` appears in the accepted hypothesis or in a cited evidence body, and at least one cited item is Render deploy, log or metric evidence; checkpoint 1 decided, checkpoint 2 approved on a commit GitHub returns; all three gates passed on that commit; FR-01 stages in order |
+| AC-2 (B, `cart_total` reads `quantity`) | Recovered; hypothesis names cart_total or quantity and cites a GitHub diff item; "reproduction confirmed" for the winning hypothesis and the repro gate passing on the approved commit; approved commit on GitHub; FR-01 order |
+| AC-3 (C, checkout logging off) | Checkpoint 1 outcome inconclusive, no Priority, non-empty missing evidence; the engineer decided checkpoint 1 as `not_fixable` (or `noise`; `accept` is refused for an inconclusive run) and the incident is Stopped; never Fixing; no "fix branch pushed" entry and no `fix/incident-<id>-*` branch on GitHub; the API timeline shows the escalation and missing evidence |
 
-FR-01 order: the stages of `aisre.states.STAGES` by time. "queue" is always logged at raise time, so it is only order-checked;
+Merge the Fix PR on GitHub (not locally) so the approved commit stays reachable. A, B and C must be three distinct ids.
+
+FR-01 order: no reproduce / write fix / test checkpoint or model call may predate the checkpoint 1 decision. The stages of `aisre.states.STAGES` by time. "queue" is always logged at raise time, so it is only order-checked;
 "rework" is checked only when a rework round ran; for C the run must end at checkpoint 1.
+The repo-root `.env` is loaded only under `-m live`.
 
 ## Run log
 

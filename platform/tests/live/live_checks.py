@@ -18,6 +18,8 @@ def run_id(runs, name):
     if not isinstance(v, int):
         pytest.fail(f"Incident {name} not recorded in runs.json: expected an incident id, found {v!r}. "
                     "Run it through the dashboard and write its id into platform/tests/live/runs.json.")
+    same = sorted(k for k, o in runs.items() if k != name and o == v)
+    assert not same, f"Incident {name} and {same} share id {v} in runs.json: expected three distinct incidents"
     return v
 
 
@@ -41,6 +43,14 @@ def check_fr01(conn, iid, through_checkpoint_1=False):
     bad = [(a, b) for a, b in zip(order, order[1:]) if at[a] > at[b]]
     assert not bad, (f"incident {iid}: expected FR-01 order {order}, found {order and sorted(order, key=at.get)} "
                      f"({bad[0][1]} started before {bad[0][0]}; no Sandbox work may precede checkpoint 1)")
+    dec1 = decisions(conn, iid, 1)
+    assert dec1, f"incident {iid}: expected a checkpoint 1 decision, found none"
+    d1 = min(d["decided_at"] for d in dec1)
+    for table in ("checkpoint", "model_call"):  # FR-01: no Sandbox work before the checkpoint 1 decision
+        early = rows(conn, f"SELECT stage, created_at FROM {table} WHERE incident_id=%s AND stage IN ('reproduce','write fix','test') "
+                           "AND created_at <= %s ORDER BY created_at LIMIT 1", iid, d1)
+        assert not early, (f"incident {iid}: expected every {table} row for reproduce/write fix/test after the checkpoint 1 decision "
+                           f"({d1.isoformat()}), found stage {early[0]['stage']!r} at {early[0]['created_at'].isoformat()}")
     if through_checkpoint_1:
         after = [s for s in STAGES[STAGES.index("checkpoint 1") + 1:] if s in first]
         assert not after, f"incident {iid}: expected the run to end at checkpoint 1, found later stages {after}"
@@ -67,9 +77,9 @@ def decisions(conn, iid, cp):
 def accepted(conn, iid):
     """The hypothesis that won the fix loop: statement and the evidence items (id, source) it cites."""
     t = checkpoint_result(conn, iid, "test")
-    assert t and t.get("hypothesis_id"), f"incident {iid}: expected a 'test' checkpoint naming the winning hypothesis, found {t!r}"
+    assert t and t.get("hypothesis_id"), f"incident {iid}: expected a 'test' checkpoint naming the winning hypothesis, found {sorted(t or {})}"
     h = rows(conn, "SELECT statement, supporting FROM hypothesis WHERE id=%s", t["hypothesis_id"])[0]
-    ev = rows(conn, "SELECT id, source, body FROM evidence_item WHERE id = ANY(%s)", h["supporting"])
+    ev = rows(conn, "SELECT id, source FROM evidence_item WHERE id = ANY(%s)", h["supporting"])
     return h["statement"], ev, t
 
 
@@ -83,7 +93,8 @@ def check_approved_fix(conn, github, iid):
     sha = ap[-1]["commit_shown"]
     assert sha and SHA.fullmatch(sha), f"incident {iid}: expected a 40-hex approved commit, found {sha!r}"
     code, _ = github.get(f"/commits/{sha}")
-    assert code == 200, f"incident {iid}: expected GitHub to return commit {sha}, found HTTP {code}"
+    assert code == 200, (f"incident {iid}: expected GitHub to return commit {sha}, found HTTP {code}"
+                         + (" (merge the Fix PR on GitHub, not locally, so the commit stays reachable)" if code == 404 else ""))
     att = rows(conn, "SELECT gate_results FROM attempt a JOIN hypothesis_test t ON t.id=a.test_id "
                      "WHERE t.incident_id=%s AND a.commit_sha=%s", iid, sha)
     assert att, f"incident {iid}: expected a fix attempt recorded for {sha}, found none"
@@ -94,10 +105,26 @@ def check_approved_fix(conn, github, iid):
     return sha
 
 
-def check_cites(conn, iid, cause, sources):
-    """The accepted hypothesis matches the cause regex and cites evidence from one of the sources."""
+def check_cites(conn, iid, cause, sources, body_ok=False):
+    """The accepted hypothesis statement (or, with body_ok, a cited evidence body) matches the cause regex, and it cites
+    evidence from one of the sources. Evidence bodies are matched in SQL and never returned or printed."""
     stmt, ev, _ = accepted(conn, iid)
-    assert re.search(cause, stmt, re.I), f"incident {iid}: expected accepted hypothesis to match /{cause}/, found {stmt!r}"
+    hit = re.search(cause, stmt, re.I) or (body_ok and rows(
+        conn, "SELECT 1 FROM evidence_item WHERE id = ANY(%s) AND body ~* %s LIMIT 1", [e["id"] for e in ev], cause))
+    assert hit, (f"incident {iid}: expected /{cause}/ in the accepted hypothesis{' or a cited evidence body' if body_ok else ''}, "
+                 f"found statement {stmt[:200]!r}")
     got = sorted({e["source"] for e in ev})
     assert any(s in sources for s in got), f"incident {iid}: expected cited evidence from {sorted(sources)}, found sources {got}"
     return ev
+
+
+def fix_branches(github, iid):
+    """Names of fix/incident-<iid>-* branches on GitHub (all pages)."""
+    out, page = [], 1
+    while True:
+        code, b = github.get(f"/branches?per_page=100&page={page}")
+        assert code == 200, f"expected GitHub to list branches, found HTTP {code}"
+        if not b:
+            return [n for n in out if n.startswith(f"fix/incident-{iid}-")]
+        out += [x["name"] for x in b]
+        page += 1

@@ -12,10 +12,9 @@ from aisre import dotenv
 from aisre.db import DEFAULT_URL
 from live_checks import run_id
 
-dotenv.load()  # repo-root .env, only through aisre.dotenv; values are never printed
-
-
 def pytest_configure(config):
+    if "live" in (config.getoption("-m") or ""):
+        dotenv.load()  # repo-root .env, only through aisre.dotenv, only for live runs; values are never printed
     config.addinivalue_line("markers", "live: verifies a recorded live run (needs .env, DB, GitHub); run with -m live")
 
 
