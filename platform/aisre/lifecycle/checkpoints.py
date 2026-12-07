@@ -13,7 +13,6 @@ import re
 import subprocess
 from datetime import datetime
 
-from aisre.lifecycle.fix import _lock as _push_lock  # the key fix.test() takes around its state check and push
 from aisre.masking import mask_text
 from aisre.states import IllegalTransition, transition
 
@@ -58,12 +57,14 @@ class Ports:
             return self._tip(branch)
         if not BRANCH.fullmatch(branch or ""):
             raise ValueError("not a Fix branch")
-        # The remote tip (what the engineer would merge), read through the clone's `origin`. Any failure raises: fail closed.
-        r = subprocess.run(["git", "-C", os.environ["AISRE_REPO_CLONE"], "ls-remote", "origin", f"refs/heads/{branch}"],
-                           capture_output=True, text=True, check=True, timeout=30)
-        sha = r.stdout.split("\t")[0].strip()
+        # ponytail: the tip is read from the local clone (AISRE_REPO_CLONE), no network, cheap enough to repeat under the lock.
+        # The platform is the only writer to fix/* and pushes exactly its local tip, so a commit someone else pushes to the remote
+        # is an accepted limit: approval does not watch the remote (AC-11 says the same); it is recorded as the decision's commit.
+        r = subprocess.run(["git", "-C", os.environ["AISRE_REPO_CLONE"], "rev-parse", "--verify", "-q", f"refs/heads/{branch}"],
+                           capture_output=True, text=True, check=True, timeout=10)
+        sha = r.stdout.strip()
         if not SHA.fullmatch(sha):
-            raise ValueError("branch not found on origin")
+            raise ValueError("not a 40-character commit sha")
         return sha
 
     def release(self, iid, keep_branch):
@@ -122,7 +123,8 @@ def _choice(b, allowed):
 # --- shared writes --------------------------------------------------------------------------------
 def _lock(conn, iid):
     """Advisory lock first (the same one fix.test() holds while it checks state and pushes), then the row lock. In a transaction."""
-    _push_lock(conn, iid)
+    from aisre.lifecycle.fix import _lock as push_lock  # lazy (importing fix builds the Fixer); same key fix.test() uses
+    push_lock(conn, iid)
     row = conn.execute("SELECT state, paused_from, proposed_priority, affected_service FROM incident WHERE id=%s FOR UPDATE",
                        (iid,)).fetchone()
     if not row:

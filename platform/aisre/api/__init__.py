@@ -209,7 +209,7 @@ def create_app(dsn=None, render=None, release=None, tip=None):
         # ponytail: aisre.model reads AISRE_TOKEN_CAP inline (no accessor, and model/ is out of T11's scope); same rule repeated here.
         try:
             m["token_cap"] = int(os.environ.get("AISRE_TOKEN_CAP", TOKEN_CAP_DEFAULT))
-        except ValueError:  # a bad value falls back to the default instead of a 500 (model/ is out of scope)
+        except ValueError:  # display only: model/ (out of T11's scope) raises on a non-numeric AISRE_TOKEN_CAP, so the real cap is not this
             m["token_cap"] = TOKEN_CAP_DEFAULT
         return jsonify(m)
 

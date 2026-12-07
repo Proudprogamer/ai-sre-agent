@@ -600,27 +600,45 @@ def test_deploy_without_timezone_fails_closed(db, rig):
     untouched(db, iid, "AwaitingApproval")
 
 
-def test_default_tip_reads_origin_and_fails_closed(monkeypatch):
+def test_default_tip_reads_the_local_branch_and_fails_closed(monkeypatch):
     monkeypatch.setenv("AISRE_REPO_CLONE", "/clone")
     calls = []
 
     def run(cmd, **kw):
-        calls.append(cmd)
+        calls.append((cmd, kw.get("timeout")))
         if out[0] is None:
-            raise subprocess.CalledProcessError(128, cmd)
+            raise subprocess.CalledProcessError(1, cmd)
         return subprocess.CompletedProcess(cmd, 0, out[0], "")
 
     monkeypatch.setattr(checkpoints.subprocess, "run", run)
     ports = checkpoints.Ports(None)
-    out = [f"{B}\trefs/heads/{BRANCH}\n"]
+    out = [B + "\n"]
     assert ports.tip(BRANCH) == B
-    assert calls[0] == ["git", "-C", "/clone", "ls-remote", "origin", f"refs/heads/{BRANCH}"]
-    for bad in ("", None, "garbage\trefs/heads/x"):  # missing branch, git failure, junk output
+    assert calls[0] == (["git", "-C", "/clone", "rev-parse", "--verify", "-q", f"refs/heads/{BRANCH}"], 10)
+    for bad in ("", None, "abc123", B + "0", "g" * 40):  # missing branch, git failure, not exactly 40 hex
         out = [bad]
         with pytest.raises(Exception):
             ports.tip(BRANCH)
     with pytest.raises(ValueError):
         ports.tip("main")  # not a Fix branch: never sent to git
+    assert len(calls) == 6
+
+
+def test_checkpoints_and_fix_use_the_same_advisory_key(db):
+    seen = []
+
+    class Spy:
+        def execute(self, sql, args=()):
+            seen.append((sql, args))
+            return self
+
+        def fetchone(self):
+            return None
+
+    with pytest.raises(checkpoints.Refusal):
+        checkpoints._lock(Spy(), 7)  # takes the advisory lock, then finds no incident
+    fix._lock(Spy(), 7)
+    assert len(seen) == 3 and seen[0] == seen[2] and "pg_advisory_xact_lock" in seen[0][0]  # same SQL and same key
 
 
 def test_release_failure_with_a_failing_timeline_insert_is_still_200(db, rig):
