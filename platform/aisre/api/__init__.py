@@ -207,7 +207,10 @@ def create_app(dsn=None, render=None, release=None, tip=None):
         if not m:
             return jsonify(error="not found"), 404
         # ponytail: aisre.model reads AISRE_TOKEN_CAP inline (no accessor, and model/ is out of T11's scope); same rule repeated here.
-        m["token_cap"] = int(os.environ.get("AISRE_TOKEN_CAP", TOKEN_CAP_DEFAULT))
+        try:
+            m["token_cap"] = int(os.environ.get("AISRE_TOKEN_CAP", TOKEN_CAP_DEFAULT))
+        except ValueError:  # a bad value falls back to the default instead of a 500 (model/ is out of scope)
+            m["token_cap"] = TOKEN_CAP_DEFAULT
         return jsonify(m)
 
     @app.get("/incidents/<int:iid>/timeline/export")

@@ -7,19 +7,22 @@ approval only records the decision and shows the branch and commit.
 Side effects outside PostgreSQL go through `Ports` so tests can fake them: the read-only Render deploy list (NFR-17), the
 Fix branch tip, and the Sandbox release (fix.release, NFR-21).
 """
+import logging
 import os
 import re
 import subprocess
 from datetime import datetime
 
+from aisre.lifecycle.fix import _lock as _push_lock  # the key fix.test() takes around its state check and push
 from aisre.masking import mask_text
 from aisre.states import IllegalTransition, transition
 
 LEVELS = ("P1", "P2", "P3", "P4")
 CHOICES1 = ("accept", "change", "noise", "not_fixable")
 CHOICES2 = ("approve", "reject", "request_changes")
-SHA = re.compile(r"[0-9a-f]{7,64}")
+SHA = re.compile(r"[0-9a-f]{40}")
 BRANCH = re.compile(r"fix/[A-Za-z0-9._/-]+")
+log = logging.getLogger("aisre.checkpoints")
 RECOVERABLE = ("FixApproved", "FixRejected", "Inconclusive")
 
 
@@ -55,10 +58,13 @@ class Ports:
             return self._tip(branch)
         if not BRANCH.fullmatch(branch or ""):
             raise ValueError("not a Fix branch")
-        # ponytail: the tip is read from the local clone (AISRE_REPO_CLONE) where the Fix loop commits, not from GitHub.
-        r = subprocess.run(["git", "-C", os.environ["AISRE_REPO_CLONE"], "rev-parse", "--verify", "-q", f"refs/heads/{branch}"],
-                           capture_output=True, text=True, check=True, timeout=10)
-        return r.stdout.strip()
+        # The remote tip (what the engineer would merge), read through the clone's `origin`. Any failure raises: fail closed.
+        r = subprocess.run(["git", "-C", os.environ["AISRE_REPO_CLONE"], "ls-remote", "origin", f"refs/heads/{branch}"],
+                           capture_output=True, text=True, check=True, timeout=30)
+        sha = r.stdout.split("\t")[0].strip()
+        if not SHA.fullmatch(sha):
+            raise ValueError("branch not found on origin")
+        return sha
 
     def release(self, iid, keep_branch):
         with self._connect() as conn:  # fix.release unpacks tuple rows
@@ -66,18 +72,28 @@ class Ports:
                 return self._release(conn, iid, keep_branch=keep_branch)
             from aisre.lifecycle import fix  # lazy: importing fix builds the Fixer and pulls in the Sandbox module
             return fix.release(conn, iid, keep_branch=keep_branch)
-    # ponytail: release removes the local worktree/container and, when keep_branch is false, the LOCAL fix/* branch. The pushed
-    # remote branch is not deleted: no adapter method exists and adding one is outside T11's scope.
+    # ponytail: keep_branch=false is LOCAL-ONLY by the user's decision: release removes the worktree, container and local fix/*
+    # branch. The pushed remote branch is never deleted by the platform; the engineer deletes it themselves.
+    # ponytail: fix.release stops at the first failed destroy (fix.py is out of T11's scope), so later Sandboxes of the incident
+    # may stay behind; that case shows up as release_error and a failed timeline entry.
 
 
 # --- input ----------------------------------------------------------------------------------------
+def _utf8(v):
+    try:
+        v.encode("utf-8")
+        return True
+    except UnicodeEncodeError:  # a lone surrogate from JSON "\\ud800"
+        return False
+
+
 def _str(b, field, required=False):
     v = b.get(field)
     if v is None or (isinstance(v, str) and not v.strip()):
         if required:
             raise _bad(f"{field} is required", field)
         return None
-    if not isinstance(v, str) or "\x00" in v:
+    if not isinstance(v, str) or "\x00" in v or not _utf8(v):
         raise _bad(f"{field} must be a string without NUL bytes", field)
     return mask_text(v.strip())
 
@@ -93,7 +109,7 @@ def _commit(b, required):
     if c is None and not required:
         return None
     if not isinstance(c, str) or not SHA.fullmatch(c.strip().lower()):
-        raise _bad("commit is required: the commit sha the engineer saw", "commit")
+        raise _bad("commit is required: full 40-character sha required", "commit")
     return c.strip().lower()
 
 
@@ -105,6 +121,8 @@ def _choice(b, allowed):
 
 # --- shared writes --------------------------------------------------------------------------------
 def _lock(conn, iid):
+    """Advisory lock first (the same one fix.test() holds while it checks state and pushes), then the row lock. In a transaction."""
+    _push_lock(conn, iid)
     row = conn.execute("SELECT state, paused_from, proposed_priority, affected_service FROM incident WHERE id=%s FOR UPDATE",
                        (iid,)).fetchone()
     if not row:
@@ -133,6 +151,13 @@ def _queue(conn, iid):
     conn.execute("INSERT INTO job (incident_id, status) VALUES (%s,'queued')", (iid,))
 
 
+def _peek(conn, iid):
+    row = conn.execute("SELECT state, affected_service FROM incident WHERE id=%s", (iid,)).fetchone()
+    if not row:
+        raise Refusal(404, "not found")
+    return row
+
+
 def _release(conn, iid, keep, ports):
     """After the decision is committed (it cannot be undone, a failed release must not undo it). -> error text or None."""
     try:
@@ -140,8 +165,11 @@ def _release(conn, iid, keep, ports):
         return None
     except Exception as e:
         err = mask_text(f"{type(e).__name__}: {e}")
-        conn.execute("INSERT INTO timeline_entry (incident_id, actor, action, stage, status, reason) "
-                     "VALUES (%s,'platform','sandbox release failed','checkpoint 2','failed',%s)", (iid, err))
+        try:
+            conn.execute("INSERT INTO timeline_entry (incident_id, actor, action, stage, status, reason) "
+                         "VALUES (%s,'platform','sandbox release failed','checkpoint 2','failed',%s)", (iid, err))
+        except Exception:  # the decision is committed: a DB error here must not turn it into a 500
+            log.exception("could not record the failed Sandbox release for incident %s", iid)
         return err
 
 
@@ -188,22 +216,32 @@ def _new_evidence(conn, iid, since):
                              (iid, since)).fetchone())
 
 
-def _void(conn, iid, service, ck, ports):
-    """NFR-17. -> (reason or None, current commit). Anything that cannot be verified counts as void: never approve blindly."""
+def _tip_void(ck, ports):
     try:
         tip = ports.tip(ck["branch"])
     except Exception:
         return "the Fix branch tip cannot be read, so the approval cannot be checked", ck["commit"]
     if tip != ck["commit"]:
         return "stale Fix branch: a newer commit was pushed after this checkpoint", tip
-    if _new_evidence(conn, iid, ck["at"]):
-        return "new evidence arrived after this checkpoint", ck["commit"]
+    return None
+
+
+def _deploy_void(ck, service, ports):
     try:
         deploys = ports.deploys(os.environ.get("AISRE_RENDER_SERVICE_ID") or service)
-        newer = any(datetime.fromisoformat((d.get("deploy") or d)["createdAt"]) > ck["at"] for d in deploys)
+        newer = any(datetime.fromisoformat((d.get("deploy") or d)["createdAt"]) > ck["at"] for d in deploys)  # naive time -> TypeError
     except Exception:
-        return "Render is unreachable or unreadable, so new deploys cannot be ruled out", ck["commit"]
-    return ("the service was deployed after this checkpoint", ck["commit"]) if newer else (None, ck["commit"])
+        return "Render is unreachable or unreadable, so new deploys cannot be ruled out"
+    return "the service was deployed after this checkpoint" if newer else None
+
+
+def _void(conn, iid, service, ck, ports):
+    """NFR-17. -> (reason or None, current commit). Anything that cannot be verified counts as void: never approve blindly."""
+    if (v := _tip_void(ck, ports)):
+        return v
+    if _new_evidence(conn, iid, ck["at"]):
+        return "new evidence arrived after this checkpoint", ck["commit"]
+    return _deploy_void(ck, service, ports), ck["commit"]
 
 
 def checkpoint2(conn, iid, b, ports):
@@ -215,7 +253,7 @@ def checkpoint2(conn, iid, b, ports):
         reason = _str(b, "reason", True)
     ck = None
     if choice == "approve":
-        row = _lock(conn, iid)  # unlocked read: the lock is retaken below, after the network calls
+        row = _peek(conn, iid)  # no lock across the network calls; everything is re-checked under the lock below
         if row["state"] != "AwaitingApproval":
             raise Refusal(409, f"the incident is {row['state']}, not waiting at checkpoint 2")
         ck = _tested(conn, iid)
@@ -224,15 +262,21 @@ def checkpoint2(conn, iid, b, ports):
         why, current = _void(conn, iid, row["affected_service"], ck, ports)
         if why:
             raise Refusal(409, f"approval is void: {why}", current_commit=current, void=why)
+    if ck and (why := _deploy_void(ck, row["affected_service"], ports)):  # one more poll just before the lock
+        raise Refusal(409, f"approval is void: {why}", current_commit=ck["commit"], void=why)
+    # ponytail: a Render deploy landing after that last poll is not caught: no row lock is held across HTTP. The window is one
+    # request; the dashboard re-polls on GET /checkpoint. Upgrade path: a deploy webhook that voids the checkpoint.
     with conn.transaction():
         row = _lock(conn, iid)
         if row["state"] != "AwaitingApproval":
             raise Refusal(409, f"the incident is {row['state']}, not waiting at checkpoint 2")
-        if ck:  # a rework or new evidence landed while we were checking
+        if ck:  # a rework, a new branch tip or new evidence landed while we were checking
             now = _tested(conn, iid)
-            if now["id"] != ck["id"] or _new_evidence(conn, iid, ck["at"]):
-                raise Refusal(409, "approval is void: the checkpoint changed while it was being checked",
-                              current_commit=now["commit"])
+            changed = now["id"] != ck["id"] or _new_evidence(conn, iid, ck["at"]) or _tip_void(ck, ports)
+            if changed:
+                tip = changed[1] if isinstance(changed, tuple) else now["commit"]
+                raise Refusal(409, "approval is void: the checkpoint changed while it was being checked", current_commit=tip,
+                              void="the checkpoint changed while it was being checked")
         if choice == "approve":
             _decide(conn, iid, 2, choice, person, reason, commit, True)
             _move(conn, iid, row, "FixApproved", reason, "checkpoint 2")
@@ -282,7 +326,10 @@ def pending(conn, iid, ports):
                          "ORDER BY round DESC LIMIT 1", (iid,)).fetchone()
         return {**(r["result"] if r else {}), "checkpoint": 1, "proposed_priority": row["proposed_priority"]}
     if row["state"] == "AwaitingApproval":
-        ck = _tested(conn, iid)
+        try:
+            ck = _tested(conn, iid)
+        except Refusal as e:  # shown as void rather than an error, so the dashboard can still render the card
+            return {"checkpoint": 2, "tested_commit": None, "branch": None, "void": e.body["error"], "current_commit": None}
         why, current = _void(conn, iid, row["affected_service"], ck, ports)
         return {**ck["result"], "checkpoint": 2, "tested_commit": ck["commit"], "branch": ck["branch"], "void": why,
                 "current_commit": current}

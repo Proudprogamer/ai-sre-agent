@@ -1,10 +1,14 @@
 import json
+import subprocess
+import threading
+import time
 from datetime import datetime, timedelta, timezone
 
 import psycopg
 import pytest
 
 from aisre import api
+from aisre.lifecycle import checkpoints, fix
 from aisre.db import init_schema
 from aisre.states import IllegalTransition, TRANSITIONS, transition
 from aisre.worker import Worker
@@ -35,10 +39,12 @@ def db(dsn):
 
 class FakeRender:
     def __init__(self):
-        self.deploys, self.down, self.calls = [], False, []
+        self.deploys, self.down, self.calls, self.on_call = [], False, [], None
 
     def list_deploys(self, service, limit=20, **kw):
         self.calls.append(service)
+        if self.on_call:
+            self.on_call(len(self.calls))
         if self.down:
             raise OSError("render unreachable")
         return self.deploys
@@ -512,3 +518,155 @@ def test_measures_token_cap(db, rig, monkeypatch):
     assert rig.client.get(f"/incidents/{iid}/measures").get_json()["token_cap"] == TOKEN_CAP_DEFAULT
     monkeypatch.setenv("AISRE_TOKEN_CAP", "1234")
     assert rig.client.get(f"/incidents/{iid}/measures").get_json()["token_cap"] == 1234
+
+
+# --- review round: locks, re-checks, input edges --------------------------------------------------
+def test_cancel_waits_for_the_push_guards_advisory_lock(db, rig, dsn):
+    iid = mk(db, "Fixing")
+    holder = psycopg.connect(dsn, autocommit=True)
+    out = {}
+    try:
+        with holder.transaction():
+            fix._lock(holder, iid)  # what fix.test() holds between its state check and the push
+            t = threading.Thread(target=lambda: out.update(r=rig.app.test_client().post(
+                f"/incidents/{iid}/cancel", json={"person": "a", "reason": "r", "keep_branch": True})))
+            t.start()
+            time.sleep(0.7)
+            assert t.is_alive() and state(db, iid) == "Fixing"  # blocked, nothing committed
+        t.join(10)
+    finally:
+        holder.close()
+    assert out["r"].status_code == 200 and state(db, iid) == "Cancelled"
+
+
+@pytest.mark.parametrize("other", ["approve", "cancel"])
+def test_racing_decisions_exactly_one_wins(db, rig, other):
+    iid = at2(db, rig)
+    bodies = [("checkpoint2", {"person": "a", "choice": "approve", "commit": A}),
+              ("checkpoint2", {"person": "b", "choice": "approve", "commit": A}) if other == "approve"
+              else ("cancel", {"person": "b", "reason": "r", "keep_branch": True})]
+    codes, gate = [], threading.Barrier(2)
+
+    def go(path, body):
+        c = rig.app.test_client()
+        gate.wait()
+        codes.append(c.post(f"/incidents/{iid}/{path}", json=body).status_code)
+
+    ts = [threading.Thread(target=go, args=b) for b in bodies]
+    [t.start() for t in ts]
+    [t.join(30) for t in ts]
+    assert sorted(codes) == [200, 409]
+    assert len(decisions(db, iid)) == 1 and len(moves(db, iid)) == 1
+    assert state(db, iid) in ("FixApproved", "Cancelled")
+
+
+def test_phase2_catches_evidence_injected_after_the_checks(db, rig):
+    iid = at2(db, rig)
+
+    def inject(n):  # the second (pre-lock) Render poll returns, then evidence lands before the locked re-check
+        if n == 2:
+            db.execute("INSERT INTO evidence_item (incident_id, source, body) VALUES (%s,'render_logs','late')", (iid,))
+
+    rig.render.on_call = inject
+    r = rig.post(iid, "checkpoint2", person="a", choice="approve", commit=A)
+    assert r.status_code == 409 and "changed while" in r.get_json()["error"] and r.get_json()["current_commit"] == A
+    untouched(db, iid, "AwaitingApproval")
+    assert rig.released == []
+
+
+def test_phase2_catches_a_tip_change_under_the_lock(db, rig):
+    iid = at2(db, rig)
+    calls = []
+    rig.tip = lambda branch: (calls.append(1), A if len(calls) == 1 else B)[1]  # the push lands after the first read
+    app = api.create_app(rig.dsn, render=rig.render, release=rig.release, tip=rig.tip)
+    r = app.test_client().post(f"/incidents/{iid}/checkpoint2", json={"person": "a", "choice": "approve", "commit": A})
+    assert r.status_code == 409 and r.get_json()["current_commit"] == B and len(calls) == 2
+    untouched(db, iid, "AwaitingApproval")
+
+
+def test_phase2_catches_a_rework_checkpoint(db, rig):
+    iid = at2(db, rig)
+    rig.render.on_call = lambda n: put_tested(db, iid, B, rnd=2, age="0 seconds") if n == 2 else None
+    r = rig.post(iid, "checkpoint2", person="a", choice="approve", commit=A)
+    assert r.status_code == 409 and r.get_json()["current_commit"] == B
+    untouched(db, iid, "AwaitingApproval")
+
+
+def test_deploy_without_timezone_fails_closed(db, rig):
+    iid = at2(db, rig)
+    rig.render.deploys = [{"deploy": {"createdAt": "2020-01-01T00:00:00"}}]
+    r = rig.post(iid, "checkpoint2", person="a", choice="approve", commit=A)
+    assert r.status_code == 409 and "Render" in r.get_json()["void"]
+    untouched(db, iid, "AwaitingApproval")
+
+
+def test_default_tip_reads_origin_and_fails_closed(monkeypatch):
+    monkeypatch.setenv("AISRE_REPO_CLONE", "/clone")
+    calls = []
+
+    def run(cmd, **kw):
+        calls.append(cmd)
+        if out[0] is None:
+            raise subprocess.CalledProcessError(128, cmd)
+        return subprocess.CompletedProcess(cmd, 0, out[0], "")
+
+    monkeypatch.setattr(checkpoints.subprocess, "run", run)
+    ports = checkpoints.Ports(None)
+    out = [f"{B}\trefs/heads/{BRANCH}\n"]
+    assert ports.tip(BRANCH) == B
+    assert calls[0] == ["git", "-C", "/clone", "ls-remote", "origin", f"refs/heads/{BRANCH}"]
+    for bad in ("", None, "garbage\trefs/heads/x"):  # missing branch, git failure, junk output
+        out = [bad]
+        with pytest.raises(Exception):
+            ports.tip(BRANCH)
+    with pytest.raises(ValueError):
+        ports.tip("main")  # not a Fix branch: never sent to git
+
+
+def test_release_failure_with_a_failing_timeline_insert_is_still_200(db, rig):
+    iid = at2(db, rig)
+    rig.release_error = RuntimeError("docker gone")
+    # make the failure-entry insert fail: the trigger refuses INSERT for this incident only
+    db.execute("CREATE FUNCTION no_fail_rows() RETURNS trigger AS $$ BEGIN IF NEW.action='sandbox release failed' THEN "
+               "RAISE EXCEPTION 'boom'; END IF; RETURN NEW; END $$ LANGUAGE plpgsql")
+    db.execute("CREATE TRIGGER t_nofail BEFORE INSERT ON timeline_entry FOR EACH ROW EXECUTE FUNCTION no_fail_rows()")
+    r = rig.post(iid, "checkpoint2", person="a", choice="reject", reason="r", keep_branch=True)
+    assert r.status_code == 200 and "docker gone" in r.get_json()["release_error"] and state(db, iid) == "FixRejected"
+
+
+def test_token_cap_non_numeric_falls_back(db, rig, monkeypatch):
+    from aisre.model import TOKEN_CAP_DEFAULT
+    iid = mk(db, "Fixing")
+    monkeypatch.setenv("AISRE_TOKEN_CAP", "lots")
+    r = rig.client.get(f"/incidents/{iid}/measures")
+    assert r.status_code == 200 and r.get_json()["token_cap"] == TOKEN_CAP_DEFAULT
+
+
+def test_commit_must_be_40_hex(db, rig):
+    iid = at2(db, rig)
+    for c in (A[:39], A[:7], A + "a", "g" * 40):
+        r = rig.post(iid, "checkpoint2", person="a", choice="approve", commit=c)
+        assert r.status_code == 400 and r.get_json()["field"] == "commit" and "40-character" in r.get_json()["error"]
+    untouched(db, iid, "AwaitingApproval")
+
+
+def test_get_checkpoint_without_tested_commit_is_200_void(db, rig):
+    iid = mk(db, "AwaitingApproval")
+    r = rig.client.get(f"/incidents/{iid}/checkpoint")
+    assert r.status_code == 200 and r.get_json()["checkpoint"] == 2 and r.get_json()["void"] and r.get_json()["tested_commit"] is None
+
+
+def test_lone_surrogates_are_400(db, rig):
+    iid = at1(db)
+    for body in ('{"person": "a\\ud800", "choice": "noise"}', '{"person": "a", "choice": "noise", "reason": "\\udfff"}'):
+        r = rig.client.post(f"/incidents/{iid}/checkpoint1", data=body, content_type="application/json")
+        assert r.status_code == 400 and r.get_json()["field"] in ("person", "reason")
+    untouched(db, iid, "AwaitingPriority")
+
+
+def test_oversized_body_is_413(db, rig):
+    iid = at1(db)
+    r = rig.client.post(f"/incidents/{iid}/checkpoint1", data=json.dumps({"person": "a", "choice": "noise", "reason": "x" * 70000}),
+                        content_type="application/json")
+    assert r.status_code == 413
+    untouched(db, iid, "AwaitingPriority")
