@@ -634,3 +634,36 @@ def test_config_is_validated_up_front(db, monkeypatch):
         fix.make_handlers()["reproduce"](Ctx(db, 1, 1, 1, "reproduce", "w1"))
     for k in ("AISRE_REPO_CLONE", "AISRE_BASE_COMMIT", "AISRE_GITHUB_REPO", "AISRE_IMPORT_MODULE"):
         assert k in str(e.value)
+
+
+TWO_FAIL = ("from app import total\n\n\ndef test_a():\n    assert total([{'price': 2}]) == 2\n\n\n"
+            "def test_b():\n    assert total([{'price': 3}]) == 3\n")
+
+
+def test_reproduction_with_two_failing_tests_is_refuted_at_confirm(rig):
+    r = rig({1: [reproduce_step("tests/test_two.py", TWO_FAIL)]})
+    iid = r.incident()
+    r.worker().step()
+    assert "did not fail cleanly" in r.val("SELECT status_reason FROM hypothesis WHERE id=%s", r.hids[0])
+    assert ("model", "fix", r.hids[0]) not in r.events and r.val("SELECT count(*) FROM attempt") == 0
+    assert r.val("SELECT state FROM incident WHERE id=%s", iid) == "Inconclusive"
+
+
+@pytest.mark.parametrize("counts,ok", [({"failed": 1}, True), ({"failed": 2}, False), ({"failed": 1, "passed": 1}, False),
+                                       ({"failed": 1, "errors": 1}, False), (None, False)])
+def test_default_confirm_fails_requires_exactly_one_failure(monkeypatch, counts, ok):
+    monkeypatch.setattr(fix, "_image", lambda sb: "img")
+    monkeypatch.setattr(fix, "_run", lambda *a, **k: {"exit_code": 1, "output": "x", "full": ""})
+    monkeypatch.setattr(fix, "_pytest", lambda r, n: counts)
+    sb = type("S", (), {"wt": "."})()
+    assert fix._confirm_fails(sb, "tests/t.py")[0] is ok
+
+
+def test_release_needs_no_base_commit_env(rig, monkeypatch):
+    r = rig({1: [reproduce_step(), fix_step()]})
+    iid = r.incident()
+    r.worker().step()
+    monkeypatch.delenv("AISRE_BASE_COMMIT", raising=False)
+    f = fix.make_fixer(repo=r.repo, workdir=r.tmp / "work")  # no base, restarted worker
+    f.release(r.db, iid, keep_branch=False)
+    assert r.branches() == [] and not (r.tmp / "work" / f"fix_incident-{iid}-h{r.hids[0]}" / "wt").exists()

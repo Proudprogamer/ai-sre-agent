@@ -63,11 +63,11 @@ def _connect():
 
 
 def _confirm_fails(sb, path):
-    """The new test must fail cleanly (one failure, no errors/skips) at the base code, inside the Sandbox container."""
+    """The new test must fail cleanly (exactly one failure (gate 1), no errors/skips) at the base code, inside the Sandbox container."""
     nonce = uuid.uuid4().hex
     r = _run(sb, _image(sb), sb.wt, _with_xml(shlex.quote(path), nonce))
     c = _pytest(r, nonce)
-    ok = (r["exit_code"] == 1 and c is not None and c.get("passed", 0) == 0 and c.get("failed", 0) >= 1
+    ok = (r["exit_code"] == 1 and c is not None and c.get("passed", 0) == 0 and c.get("failed", 0) == 1
           and not any(c.get(k, 0) for k in ("errors", "skipped", "xfailed", "xpassed", "deselected")))
     return ok, r["output"]
 
@@ -219,7 +219,7 @@ class Fixer:
                                         "AND branch IS NOT NULL", (incident_id,)).fetchall():
             sb = self.sandboxes.pop(hid, None)
             root = self._root(branch)
-            sb = sb or sandbox.Sandbox("released", self.repo, self.base, branch, root, root / "wt")
+            sb = sb or sandbox.Sandbox("released", self.repo, self._base or "", branch, root, root / "wt")
             with _GIT:
                 sandbox.destroy(sb, keep_branch=keep_branch)
 
