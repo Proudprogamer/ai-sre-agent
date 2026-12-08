@@ -361,6 +361,9 @@ def call_model(conn, incident_id, stage, prompt, *, schema=None, tools_policy, w
     cap = int(os.environ.get("AISRE_TOKEN_CAP", TOKEN_CAP_DEFAULT))
     timeout = TIMEOUT_LONG if kind == "long" else TIMEOUT_SHORT
     prompt, system = mask_text(prompt), (mask_text(system) if system else None)  # NFR-08: before anything is sent
+    # static text, appended after masking so the masker cannot mangle it
+    tail = ("\n\nReply with only a JSON object that matches this JSON Schema:\n"
+            + json.dumps(schema, separators=(",", ":"))) if schema else ""
     st = {"attempts": 0, "tokens": 0, "outcome": "error"}
     out_text, t0 = "", time.monotonic()
     row = _x(conn, "INSERT INTO model_call (incident_id, stage, tokens, attempts, outcome) VALUES (%s,%s,0,0,'running') "
@@ -423,7 +426,7 @@ def call_model(conn, incident_id, stage, prompt, *, schema=None, tools_policy, w
                     sleep(BACKOFF[errors - 1])
 
     try:
-        p, data = prompt, None
+        p, data = prompt + tail, None
         for n in range(SCHEMA_ATTEMPTS if schema else 1):
             out_text = attempt(p)
             if not schema:
@@ -433,7 +436,7 @@ def call_model(conn, incident_id, stage, prompt, *, schema=None, tools_policy, w
             if not err:
                 break
             p = mask_text(f"{prompt}\n\nYour previous answer was rejected: {err}. "
-                          "Reply with only JSON that matches the required schema.")
+                          "Reply with only JSON that matches the required schema.") + tail
         else:
             st["outcome"] = "escalated"
             raise Escalate(f"malformed model output after {SCHEMA_ATTEMPTS} attempts: {err}")

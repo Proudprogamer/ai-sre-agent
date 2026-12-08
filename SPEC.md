@@ -319,7 +319,7 @@ The design is the Claude design canvas "AI SRE MVP — Engineer dashboard", with
 
 ### Example: following one Incident through the dashboard
 
-1. The engineer raises Incident A in S1. It appears as Queued, then Investigating, with the live marker on.
+1. The engineer raises Incident B in S1. It appears as Queued, then Investigating, with the live marker on.
 2. The Evidence and Commit views fill in: Render logs with the stack trace, the failing deploy marked, and the diff from the last good deploy.
 3. A notification says checkpoint 1 is waiting. The engineer opens S3, reads the proposed P1 with its evidence, and accepts it.
 4. The Attempts view shows two **Hypothesis tests**. One fails gate 1 on attempt 1 (the reason is shown), retries, and passes all three gates on attempt 2. The other is refuted.
@@ -357,7 +357,7 @@ These were deliberately not designed, to avoid overengineering. Each is logged s
 
 ## Acceptance criteria
 
-- AC-1: Incident A (configuration regression) on the Render test app. The config cause is found and cited, a **Fix** passes the three gates, and the engineer approves it. After merging and deploying, the engineer marks it recovered, and the timeline shows every FR-01 stage in order.
+- AC-1: Incident A (configuration regression) on the Render test app. The config cause is found and cited, including the Render deploy that changed the setting. The AI SRE never changes Render settings, so no **Fix** passes the existing suite while the setting is wrong. The Fix loop escalates, the **Incident** ends Inconclusive with the setting named, and no **Fix branch** is pushed. The engineer restores the setting on Render and marks it recovered, and the timeline shows every FR-01 stage up to the escalation in order. (Amended 2026-12-07 by the builder: a config regression is remedied outside the **Fix branch**, O4.)
 - AC-2: Incident B (code regression) on the Render test app. The code cause is found, the failing test turns passing in the **Sandbox**, the **Fix** is approved, and the **Incident** is marked recovered.
 - AC-3: Incident C (insufficient evidence, logging switched off for the failing path). The outcome is inconclusive, zero **Fix branches** are created, and the dashboard shows the escalation with the missing evidence listed.
 - AC-4: A submission without a symptom is rejected with the field named, and no **Incident record** is created. A submission with only a symptom creates an **Incident** with the other FR-04 fields prefilled.

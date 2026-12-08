@@ -24,7 +24,7 @@ _GOOD = ("live", "deactivated")
 
 
 def _iso(t):
-    return t.astimezone(timezone.utc).isoformat() if isinstance(t, datetime) else str(t)
+    return t.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ") if isinstance(t, datetime) else str(t)
 
 
 def _reason(dep, e):
