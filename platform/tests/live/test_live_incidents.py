@@ -8,13 +8,20 @@ from aisre.db import DEFAULT_URL
 from live_checks import check_approved_fix, check_cites, check_fr01, check_tested_cites, decisions, accepted, fix_branches, rows, state
 
 pytestmark = pytest.mark.live
-RENDER = {"render_deploys", "render_logs", "render_metrics"}
+DEPLOYS = {"render_deploys"}
 
 
 def test_ac1_incident_a_config_regression(inc_a, conn, github):
     iid = inc_a
     entries = check_fr01(conn, iid, escalated=True)
-    check_tested_cites(conn, iid, "TAX_RATE", RENDER)
+    # the Inconclusive move does not name the setting; the tested hypothesis shown on the Inconclusive incident does
+    check_tested_cites(conn, iid, "TAX_RATE", DEPLOYS)
+    assert rows(conn, "SELECT 1 FROM attempt a JOIN hypothesis_test t ON t.id=a.test_id WHERE t.incident_id=%s", iid),         f"incident {iid}: expected at least one fix attempt (the loop gives up after failed attempts), found none"
+    ok = rows(conn, "SELECT a.commit_sha FROM attempt a JOIN hypothesis_test t ON t.id=a.test_id "
+                    "WHERE t.incident_id=%s AND a.gate_results->>'passed'='true'", iid)
+    assert not ok, f"incident {iid}: expected no attempt to pass its gates, found {len(ok)} passing"
+    wf = [e["output_summary"] or "" for e in entries if e["stage"] == "write fix" and e["action"] == "write fix"]
+    assert wf and wf[0].startswith("every hypothesis refuted or exhausted"),         f"incident {iid}: expected the 'write fix' summary to start 'every hypothesis refuted or exhausted', found {wf[:1]}"
     d1 = [d["choice"] for d in decisions(conn, iid, 1)]
     assert d1 and d1[0] in ("accept", "change"), f"incident {iid}: expected a checkpoint 1 accept/change, found {d1}"
     assert any(e["action"] == "Fixing -> Inconclusive" for e in entries),         f"incident {iid}: expected a 'Fixing -> Inconclusive' move (the Fix loop escalates), found none"
